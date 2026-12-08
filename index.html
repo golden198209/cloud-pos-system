@@ -5808,6 +5808,97 @@ function exportRegisterCsv() {
     render(); fixCard();
 })();
 </script>
+    <script>
+/* ===== PATCH 15: Expenses mahine-wise (filter + month summary) ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    const anchor = g('expTotal').closest('.stat-card');
+    anchor.insertAdjacentHTML('beforebegin', `
+    <div class="box-section no-print">
+        <div class="row-flex">
+            <div><label>📅 Mahina</label><select id="expMonth" class="input-field" style="margin-bottom:0;"></select></div>
+            <div><label>Firm</label><select id="expFirmFilter" class="input-field" style="margin-bottom:0;"></select></div>
+            <div><label>Category</label><select id="expCatFilter" class="input-field" style="margin-bottom:0;"></select></div>
+        </div>
+        <h4 style="margin:12px 0 4px 0;">Mahine-wise kharcha</h4>
+        <div class="table-wrap"><table class="items-table" style="max-width:420px;">
+            <thead><tr><th>Mahina</th><th>Entries</th><th>Amount (₹)</th></tr></thead>
+            <tbody id="expMonthBody"></tbody></table></div>
+    </div>`);
+
+    const MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const mLabel = k => MN[+k.slice(5, 7) - 1] + ' ' + k.slice(0, 4);
+    let firstTime = true;
+
+    function fill(id, firstText, values, labelFn) {
+        const sel = g(id), prev = sel.value;
+        sel.innerHTML = '<option value="">' + firstText + '</option>' +
+            values.map(v => '<option value="' + esc(v) + '">' + esc(labelFn ? labelFn(v) : v) + '</option>').join('');
+        if (prev && values.includes(prev)) sel.value = prev;
+    }
+
+    window.renderExpenseTable = function () {
+        const tb = g('expenseTableBody');
+        if (!tb) return;
+
+        const months = [...new Set(expenses.map(e => (e.date || '').slice(0, 7)).filter(Boolean))].sort().reverse();
+        fill('expMonth', 'Sab mahine', months, mLabel);
+        fill('expFirmFilter', 'Sab Firms', companies.map(c => c.name));
+        fill('expCatFilter', 'Sab Category', [...g('expCategory').options].map(o => o.value));
+
+        // pehli baar chalu mahina dikhao (agar us mahine ka data ho)
+        if (firstTime) {
+            firstTime = false;
+            const cm = today().slice(0, 7);
+            if (months.includes(cm)) g('expMonth').value = cm;
+        }
+
+        const m = g('expMonth').value, f = g('expFirmFilter').value, c = g('expCatFilter').value;
+
+        // mahine-wise summary (firm + category filter ke hisaab se)
+        const mm = {};
+        expenses.filter(e => (!f || e.firm === f) && (!c || e.category === c)).forEach(e => {
+            const k = (e.date || '').slice(0, 7);
+            if (!k) return;
+            mm[k] = mm[k] || { n: 0, amt: 0 };
+            mm[k].n++; mm[k].amt += e.amount;
+        });
+        const sb = g('expMonthBody');
+        sb.innerHTML = '';
+        Object.keys(mm).sort().reverse().forEach(k => {
+            const tr = document.createElement('tr');
+            if (k === m) tr.style.background = '#e8f0fe';
+            tr.innerHTML = '<td><b>' + mLabel(k) + '</b></td><td>' + mm[k].n + '</td><td class="right">' + money(mm[k].amt) + '</td>';
+            tr.style.cursor = 'pointer';
+            tr.addEventListener('click', () => { g('expMonth').value = k; window.renderExpenseTable(); });
+            sb.appendChild(tr);
+        });
+        if (!Object.keys(mm).length) sb.innerHTML = '<tr><td colspan="3">Koi data nahi</td></tr>';
+
+        // list
+        tb.innerHTML = '';
+        let total = 0, shown = 0;
+        [...expenses].sort((a, b) => b.date.localeCompare(a.date))
+            .filter(e => (!m || (e.date || '').slice(0, 7) === m) && (!f || e.firm === f) && (!c || e.category === c))
+            .forEach(e => {
+                total += e.amount; shown++;
+                const tr = document.createElement('tr');
+                tr.innerHTML = `<td>${fmtDate(e.date)}</td><td>${esc(e.firm)}</td><td>${esc(e.category)}</td><td class="left">${esc(e.desc)}</td><td>${esc(e.mode)}</td><td>${money(e.amount)}</td>
+                    <td><button type="button" class="btn-danger btn-sm">Delete</button></td>`;
+                tr.querySelector('button').addEventListener('click', () => {
+                    if (!confirm('Expense delete karein?')) return;
+                    expenses = expenses.filter(x => x.id !== e.id); saveAll(); window.renderExpenseTable(); updateReports();
+                });
+                tb.appendChild(tr);
+            });
+        if (!shown) tb.innerHTML = '<tr><td colspan="7">Is filter mein koi kharcha nahi</td></tr>';
+        g('expTotal').innerText = '₹' + money(total);
+    };
+
+    ['expMonth', 'expFirmFilter', 'expCatFilter'].forEach(id => g(id).addEventListener('change', () => window.renderExpenseTable()));
+    window.renderExpenseTable();
+})();
+</script>
 </body>
 </html>
 
