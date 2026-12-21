@@ -5899,6 +5899,199 @@ function exportRegisterCsv() {
     window.renderExpenseTable();
 })();
 </script>
+    <script>
+/* ===== PATCH 16: Daily Payment Received (collection) ===== */
+(function () {
+    const g = id => document.getElementById(id);
+
+    const btn = document.createElement('button');
+    btn.className = 'tab-btn'; btn.dataset.tab = 'collection'; btn.textContent = '💰 Daily Payment Received';
+    document.querySelector('.nav-tabs').appendChild(btn);
+
+    g('settingsPanel').insertAdjacentHTML('afterend', `
+    <div id="collectionPanel" class="panel">
+        <h3>💰 Daily Payment Received</h3>
+
+        <div class="box-section no-print">
+            <b>+ Customer se payment lo</b>
+            <div class="row-flex" style="margin-top:6px;">
+                <div style="flex:2;"><label>Customer</label><input id="dcCust" class="input-field" list="dcCustList" placeholder="Naam chuno ya likho"></div>
+                <div><label>Amount ₹</label><input type="number" id="dcAmt" class="input-field" min="0" step="0.01"></div>
+                <div><label>Date</label><input type="date" id="dcDate" class="input-field"></div>
+                <div><label>Mode</label><select id="dcMode" class="input-field"><option>Cash</option><option>UPI</option><option>Bank</option><option>Cheque</option></select></div>
+            </div>
+            <input id="dcNote" class="input-field" placeholder="Note (optional)">
+            <datalist id="dcCustList"></datalist>
+            <p id="dcHint" style="font-size:12px; color:#555; margin:0 0 8px 0;"></p>
+            <button type="button" id="dcAdd" class="btn-success">Payment Save karo</button>
+        </div>
+
+        <div class="box-section no-print">
+            <div class="row-flex">
+                <div><label>From</label><input type="date" id="dcFrom" class="input-field" style="margin-bottom:0;"></div>
+                <div><label>To</label><input type="date" id="dcTo" class="input-field" style="margin-bottom:0;"></div>
+                <div><label>Firm</label><select id="dcFirm" class="input-field" style="margin-bottom:0;"></select></div>
+            </div>
+            <div style="margin-top:8px; display:flex; gap:5px; flex-wrap:wrap;">
+                <button type="button" class="btn-grey btn-sm dc-r" data-r="today">Aaj</button>
+                <button type="button" class="btn-grey btn-sm dc-r" data-r="yday">Kal</button>
+                <button type="button" class="btn-grey btn-sm dc-r" data-r="month">Is Mahine</button>
+                <button type="button" class="btn-grey btn-sm dc-r" data-r="lastmonth">Pichla Mahina</button>
+                <button type="button" id="dcPrint" class="btn-warning btn-sm">🖨️ Print</button>
+            </div>
+        </div>
+
+        <div id="dcCards" style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px;"></div>
+
+        <h4>Din-wise payment</h4>
+        <div class="table-wrap"><table class="items-table" style="max-width:640px;">
+            <thead><tr><th>Date</th><th>Payments</th><th>Cash</th><th>UPI</th><th>Bank</th><th>Cheque</th><th>Total (₹)</th></tr></thead>
+            <tbody id="dcDayBody"></tbody></table></div>
+
+        <h4 style="margin-top:20px;">Saari payments</h4>
+        <div class="table-wrap"><table class="items-table">
+            <thead><tr><th>Date</th><th>Firm</th><th>Invoice</th><th>Customer</th><th>Mode</th><th>Amount (₹)</th><th>Note</th></tr></thead>
+            <tbody id="dcBody"></tbody></table></div>
+    </div>`);
+
+    const ymdl = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const MODES = ['Cash', 'UPI', 'Bank', 'Cheque'];
+
+    function setRange(k) {
+        const n = new Date(); let f = '', t = '';
+        if (k === 'today') { f = t = today(); }
+        else if (k === 'yday') { f = t = ymdl(new Date(Date.now() - 864e5)); }
+        else if (k === 'month') { f = ymdl(new Date(n.getFullYear(), n.getMonth(), 1)); t = ymdl(new Date(n.getFullYear(), n.getMonth() + 1, 0)); }
+        else if (k === 'lastmonth') { f = ymdl(new Date(n.getFullYear(), n.getMonth() - 1, 1)); t = ymdl(new Date(n.getFullYear(), n.getMonth(), 0)); }
+        g('dcFrom').value = f; g('dcTo').value = t; render();
+    }
+
+    function pendingOf(name) {
+        return invoices.filter(i => i.customer.toLowerCase() === String(name || '').trim().toLowerCase() && i.balance > 0)
+            .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.seq || 0) - (b.seq || 0));
+    }
+
+    function fillLists() {
+        const fs = g('dcFirm'), prev = fs.value;
+        fs.innerHTML = '<option value="">Sab Firms</option>' + companies.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+        if (prev && [...fs.options].some(o => o.value === prev)) fs.value = prev;
+        const m = {};
+        invoices.forEach(i => { if (i.balance > 0) m[i.customer.toLowerCase()] = i.customer; });
+        g('dcCustList').innerHTML = Object.values(m).map(n => `<option value="${esc(n)}">`).join('');
+    }
+
+    function render() {
+        fillLists();
+        const f = g('dcFrom').value, t = g('dcTo').value, firm = g('dcFirm').value;
+        const list = [];
+        invoices.forEach(inv => {
+            if (firm && inv.firm !== firm) return;
+            (inv.payments || []).forEach(p => {
+                const d = p.date || inv.date;
+                if ((!f || d >= f) && (!t || d <= t)) list.push({ d, inv, p });
+            });
+        });
+        list.sort((a, b) => b.d.localeCompare(a.d));
+
+        const byMode = { Cash: 0, UPI: 0, Bank: 0, Cheque: 0 };
+        let total = 0;
+        const days = {};
+        list.forEach(x => {
+            const a = +x.p.amount || 0, md = MODES.includes(x.p.mode) ? x.p.mode : 'Cash';
+            total += a; byMode[md] += a;
+            const dy = days[x.d] || (days[x.d] = { n: 0, Cash: 0, UPI: 0, Bank: 0, Cheque: 0, t: 0 });
+            dy.n++; dy[md] += a; dy.t += a;
+        });
+        const exps = expenses.filter(e => (!f || e.date >= f) && (!t || e.date <= t) && (!firm || e.firm === firm));
+        const expTotal = exps.reduce((s, e) => s + e.amount, 0);
+        const expCash = exps.filter(e => e.mode === 'Cash').reduce((s, e) => s + e.amount, 0);
+
+        const card = (h, v, c) => `<div class="stat-card"><h4>${h}</h4><div style="color:${c || '#222'};">${v}</div></div>`;
+        g('dcCards').innerHTML =
+            card('Total Received', '₹' + money(total), 'green') +
+            card('Cash', '₹' + money(byMode.Cash)) + card('UPI', '₹' + money(byMode.UPI)) +
+            card('Bank', '₹' + money(byMode.Bank)) + card('Cheque', '₹' + money(byMode.Cheque)) +
+            card('Kharcha (is period ka)', '₹' + money(expTotal), '#b30000') +
+            card('Cash in hand (Cash aaya − Cash kharcha)', '₹' + money(byMode.Cash - expCash), byMode.Cash - expCash >= 0 ? 'green' : 'red');
+
+        const db = g('dcDayBody'); db.innerHTML = '';
+        Object.keys(days).sort().reverse().forEach(k => {
+            const d = days[k], tr = document.createElement('tr');
+            tr.innerHTML = `<td><b>${fmtDate(k)}</b></td><td>${d.n}</td><td class="right">${money(d.Cash)}</td><td class="right">${money(d.UPI)}</td><td class="right">${money(d.Bank)}</td><td class="right">${money(d.Cheque)}</td><td class="right"><b>${money(d.t)}</b></td>`;
+            db.appendChild(tr);
+        });
+        if (!Object.keys(days).length) db.innerHTML = '<tr><td colspan="7">Is period mein koi payment nahi aayi</td></tr>';
+
+        const tb = g('dcBody'); tb.innerHTML = '';
+        list.forEach(x => {
+            const a = +x.p.amount || 0, tr = document.createElement('tr');
+            tr.innerHTML = `<td>${fmtDate(x.d)}</td><td>${esc(x.inv.firm)}</td><td>${esc(x.inv.invNumber)}</td><td class="left">${esc(x.inv.customer)}</td><td>${esc(x.p.mode)}</td>
+                <td class="right" style="font-weight:bold; color:${a < 0 ? '#b30000' : 'green'};">${money(a)}</td><td class="left">${esc(x.p.note || '')}</td>`;
+            tb.appendChild(tr);
+        });
+        if (!list.length) tb.innerHTML = '<tr><td colspan="7">Koi payment nahi</td></tr>';
+    }
+
+    function hint() {
+        const name = g('dcCust').value.trim();
+        if (!name) { g('dcHint').innerText = ''; return; }
+        const p = pendingOf(name), tot = p.reduce((s, i) => s + i.balance, 0);
+        g('dcHint').innerHTML = p.length
+            ? `<b>${esc(name)}</b>: ${p.length} invoice pending, kul baaki <b style="color:#b30000;">₹${money(tot)}</b>. Payment sabse purane invoice se kategi.`
+            : 'Is naam ka koi pending invoice nahi mila.';
+        if (p.length && !g('dcAmt').value) g('dcAmt').value = round2(tot);
+    }
+
+    function addPayment() {
+        const name = g('dcCust').value.trim(), amt = round2(parseFloat(g('dcAmt').value) || 0);
+        if (!name) { toast('Customer ka naam daalo'); return; }
+        if (!(amt > 0)) { toast('Amount daalo'); return; }
+        const pend = pendingOf(name);
+        if (!pend.length) { toast('Is customer ka koi pending invoice nahi hai'); return; }
+        const tot = round2(pend.reduce((s, i) => s + i.balance, 0));
+        if (amt > tot + 0.01) { toast('Amount baaki (₹' + money(tot) + ') se zyada hai'); return; }
+        const date = g('dcDate').value || today(), mode = g('dcMode').value, note = g('dcNote').value.trim();
+        let left = amt; const used = [];
+        pend.forEach(inv => {
+            if (left <= 0) return;
+            const take = round2(Math.min(left, inv.balance));
+            inv.payments.push({ date, amount: take, mode, note: note || 'Daily payment' });
+            recalcPay(inv);
+            left = round2(left - take);
+            used.push(inv.invNumber);
+        });
+        saveAll(); renderAll();
+        g('dcAmt').value = ''; g('dcNote').value = ''; g('dcHint').innerText = '';
+        render();
+        toast('₹' + money(amt) + ' mil gaye. Invoice: ' + used.join(', '));
+    }
+
+    function printReport() {
+        render();
+        const f = g('dcFrom').value, t = g('dcTo').value;
+        const html = `<p style="font-size:13px;">Period: <b>${f ? fmtDate(f) : 'shuru se'}</b> se <b>${t ? fmtDate(t) : 'aaj tak'}</b>${g('dcFirm').value ? ' | Firm: <b>' + esc(g('dcFirm').value) + '</b>' : ''}</p>` +
+            g('dcCards').outerHTML + '<h4>Din-wise</h4>' + g('dcDayBody').closest('table').outerHTML + '<h4>Saari payments</h4>' + g('dcBody').closest('table').outerHTML;
+        showInfo('Payment Received Report', html);
+        setTimeout(() => printMode('info'), 300);
+    }
+
+    g('dcAdd').addEventListener('click', addPayment);
+    g('dcCust').addEventListener('input', () => { g('dcAmt').value = ''; hint(); });
+    g('dcCust').addEventListener('change', () => { g('dcAmt').value = ''; hint(); });
+    ['dcFrom', 'dcTo', 'dcFirm'].forEach(id => g(id).addEventListener('change', render));
+    document.querySelectorAll('.dc-r').forEach(b => b.addEventListener('click', () => setRange(b.dataset.r)));
+    g('dcPrint').addEventListener('click', printReport);
+
+    const oSw = window.switchTab;
+    window.switchTab = function (tabID) {
+        oSw.apply(this, arguments);
+        if (tabID === 'collection') {
+            if (!g('dcDate').value) g('dcDate').value = today();
+            if (!g('dcFrom').value && !g('dcTo').value) setRange('today'); else render();
+        }
+    };
+})();
+</script>
 </body>
 </html>
 
