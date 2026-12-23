@@ -6116,6 +6116,347 @@ function exportRegisterCsv() {
     };
 })();
 </script>
+<script>
+/* ===== PATCH 19: Bill Scan (OCR) -> review -> stock + purchase ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    let rows = [], raw = '', headGstin = '';
+
+    /* ---------- UI: buttons + hidden file + overlay ---------- */
+    const box = `<div class="box-section no-print" style="background:#e6fffa; border-color:#319795;">
+        <b>📷 Bill scan karke stock + purchase add karo</b>
+        <div style="font-size:12px; color:#234e52; margin:4px 0 8px 0;">Supplier ke bill ki photo lo. Items khud padhe jayenge, aap sirf review karke save karo.</div>
+        <button type="button" class="btn-warning bs-open">📷 Bill Scan karo</button></div>`;
+    g('inventoryPanel').querySelector('h3').insertAdjacentHTML('afterend', box);
+    const ph = g('purchasesPanel').querySelectorAll('h3')[1];
+    (ph || g('purchasesPanel').querySelector('h3')).insertAdjacentHTML('afterend', box);
+
+    document.body.insertAdjacentHTML('beforeend', `
+    <input type="file" id="bsFile" accept="image/*" multiple style="display:none;">
+    <datalist id="bsSupList"></datalist>
+    <div id="bsOverlay" class="overlay" style="z-index:3700;">
+        <div class="modal-box" style="width:1050px; max-width:98%;">
+            <h3 style="margin-top:0;">📷 Bill Scan: Review karke Save karo</h3>
+            <div id="bsProg" style="font-size:13px; padding:10px; background:#f1f3f5; border-radius:5px;"></div>
+            <div id="bsMain" style="display:none;">
+                <div class="row-flex">
+                    <div><label>Bill ki date</label><input type="date" id="bsDate" class="input-field"></div>
+                    <div><label>Firm</label><select id="bsFirm" class="input-field"></select></div>
+                    <div style="flex:2;"><label>Supplier</label><input id="bsSup" class="input-field" list="bsSupList" placeholder="Supplier ka naam"></div>
+                    <div><label>Bill No.</label><input id="bsBillNo" class="input-field"></div>
+                </div>
+                <div style="font-size:13px; line-height:1.9; margin-bottom:6px;">
+                    <label><input type="checkbox" id="bsStock" checked> Stock mein add karo</label> &nbsp;
+                    <label><input type="checkbox" id="bsPur" checked> Purchase entry banao</label> &nbsp;
+                    <label><input type="checkbox" id="bsNew" checked> Jo product stock mein nahi hain wo naye bana do</label> &nbsp;
+                    <label><input type="checkbox" id="bsCost" checked> Kharid bhaav update karo</label> &nbsp;
+                    <label><input type="checkbox" id="bsIncl"> Bill ka rate GST ke <b>saath</b> hai</label>
+                </div>
+                <div class="table-wrap"><table class="items-table">
+                    <thead><tr><th>✓</th><th class="left">Item</th><th>HSN</th><th>Qty</th><th>Rate ₹</th><th>GST %</th><th>Bikri bhaav ₹ (optional)</th><th>Amount (GST ke saath)</th><th class="left">Stock mein</th><th></th></tr></thead>
+                    <tbody id="bsBody"></tbody></table></div>
+                <button type="button" id="bsAddRow" class="btn-success btn-sm" style="margin-top:6px;">+ Item jodo</button>
+                <div id="bsTot" style="text-align:right; font-size:14px; margin:8px 0;"></div>
+                <div class="row-flex">
+                    <div><label>Abhi supplier ko diya (₹)</label><input type="number" id="bsPaid" class="input-field" min="0" step="0.01" value="0"></div>
+                    <div><label>Mode</label><select id="bsMode" class="input-field"><option>Cash</option><option>UPI</option><option>Bank</option><option>Cheque</option></select></div>
+                </div>
+                <details style="margin-bottom:8px;"><summary style="cursor:pointer; font-size:12px;">Bill se padha hua poora text (galti dhundhne ke liye)</summary>
+                    <pre id="bsRaw" style="white-space:pre-wrap; font-size:11px; background:#f8f9fa; padding:8px; max-height:200px; overflow:auto;"></pre></details>
+                <p style="font-size:12px; color:#7a5a00; margin:0 0 8px 0;">⚠️ Photo se padhna 100% sahi nahi hota. Peeli lines khaas check karo. Qty, rate aur GST sahi hain ya nahi, save se pehle dekh lo.</p>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" id="bsSave" class="btn-success" style="flex:2; display:none;">💾 Save (Stock + Purchase)</button>
+                <button type="button" id="bsCancel" class="btn-danger" style="flex:1;">Band karo</button>
+            </div>
+        </div>
+    </div>`);
+
+    document.querySelectorAll('.bs-open').forEach(b => b.addEventListener('click', () => g('bsFile').click()));
+
+    /* ---------- helpers ---------- */
+    const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const r3 = n => Math.round((+n || 0) * 1000) / 1000;
+    const words = s => new Set(String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+
+    function match(name) {
+        const n = norm(name);
+        if (!n) return null;
+        let p = inventory.find(x => norm(x.name) === n);
+        if (p) return p;
+        if (n.length >= 4) {
+            p = inventory.find(x => { const m = norm(x.name); return m.length >= 4 && (m.includes(n) || n.includes(m)); });
+            if (p) return p;
+        }
+        const w = words(name);
+        let best = null, bs = 0;
+        inventory.forEach(x => {
+            const v = words(x.name);
+            let inter = 0; w.forEach(t => { if (v.has(t)) inter++; });
+            const s = inter / (w.size + v.size - inter || 1);
+            if (s > bs) { bs = s; best = x; }
+        });
+        return bs >= 0.6 ? best : null;
+    }
+
+    /* ---------- image + OCR ---------- */
+    function prep(file) {
+        return new Promise((res, rej) => {
+            const img = new Image(), url = URL.createObjectURL(file);
+            img.onload = () => {
+                const s = Math.min(2, 2200 / Math.max(img.width, img.height));
+                const c = document.createElement('canvas');
+                c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+                const x = c.getContext('2d');
+                x.drawImage(img, 0, 0, c.width, c.height);
+                const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
+                for (let i = 0; i < a.length; i += 4) {
+                    let v = 0.299 * a[i] + 0.587 * a[i + 1] + 0.114 * a[i + 2];
+                    v = Math.max(0, Math.min(255, (v - 128) * 1.4 + 128));
+                    a[i] = a[i + 1] = a[i + 2] = v;
+                }
+                x.putImageData(d, 0, 0);
+                URL.revokeObjectURL(url); res(c);
+            };
+            img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('Ye image khul nahi paayi')); };
+            img.src = url;
+        });
+    }
+    function loadLib() {
+        return new Promise((res, rej) => {
+            if (window.Tesseract) return res();
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+            s.onload = res; s.onerror = () => rej(new Error('OCR library load nahi hui (internet check karo)'));
+            document.head.appendChild(s);
+        });
+    }
+    const prog = t => { g('bsProg').innerHTML = t; };
+    async function ocr(files) {
+        prog('⏳ OCR tayyar ho raha hai (pehli baar thoda time lagega, internet chahiye)...');
+        await loadLib();
+        const worker = await Tesseract.createWorker('eng', 1, {
+            logger: m => { if (m.status) prog('⏳ ' + esc(m.status) + ' ' + Math.round((m.progress || 0) * 100) + '%'); }
+        });
+        try { await worker.setParameters({ preserve_interword_spaces: '1' }); } catch (e) {}
+        let txt = '';
+        for (let i = 0; i < files.length; i++) {
+            prog('⏳ Page ' + (i + 1) + '/' + files.length + ' padha ja raha hai...');
+            const cv = await prep(files[i]);
+            const r = await worker.recognize(cv);
+            txt += r.data.text + '\n';
+        }
+        await worker.terminate();
+        return txt;
+    }
+
+    /* ---------- parsing ---------- */
+    const SKIP = /total|gst|tax|bank|a\/c|ifsc|invoice|bill\s*no|date|phone|mob|e-?mail|round|discount|freight|transport|rupees|terms|signature|subject|authori[sz]ed|place of supply|\bstate\b|\bpan\b|description|particulars|s\.?\s*no|hsn|qty|quantity/i;
+    const UNIT = /^(nos|no|pcs|pc|kg|kgs|mtr|mt|box|set|sqft|sft|ltr|bag|pkt|unit|units|doz|pair)\.?$/i;
+    const GS = [0, 5, 12, 18, 28];
+
+    function parseLine(line) {
+        const t = line.replace(/[|_\[\]{}]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (t.length < 5 || SKIP.test(t)) return null;
+        const tk = t.split(' '), tail = [];
+        while (tk.length > 1) {
+            const x = tk[tk.length - 1];
+            if ((/^[\d,.]+%?$/.test(x) && /\d/.test(x)) || UNIT.test(x) || /^(₹|rs\.?)$/i.test(x)) tail.unshift(tk.pop()); else break;
+        }
+        const name = tk.join(' ').replace(/^\d{1,2}\s*[.)\-]?\s+(?=[A-Za-z])/, '').replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9)\].]+$/g, '').trim();
+        if (!/[A-Za-z]{3}/.test(name)) return null;
+        let pct = null;
+        const ptoks = [], plain = [];
+        tail.forEach(x => {
+            if (UNIT.test(x) || /^(₹|rs\.?)$/i.test(x)) return;
+            if (x.endsWith('%')) { const v = parseFloat(x); if (isFinite(v)) pct = v; return; }
+            const v = parseFloat(x.replace(/,/g, ''));
+            if (isFinite(v)) { plain.push(v); ptoks.push(x); }
+        });
+        if (plain.length < 2) return null;
+        let hsn = '';
+        if (plain.length >= 4 && /^\d{4}$|^\d{6}$|^\d{8}$/.test(ptoks[0])) { hsn = ptoks[0]; plain.shift(); ptoks.shift(); }
+        const n = plain.length;
+        let hit = null;
+        for (let ai = n - 1; ai >= Math.max(1, n - 2) && !hit; ai--) {
+            for (let qi = 0; qi < ai && !hit; qi++) {
+                for (let ri = qi + 1; ri < ai && !hit; ri++) {
+                    const q = plain[qi], r = plain[ri], a = plain[ai];
+                    if (q <= 0 || r <= 0) continue;
+                    for (const gg of GS) {
+                        if (Math.abs(q * r * (1 + gg / 100) - a) <= Math.max(1, a * 0.005)) { hit = { q, r, gg, used: [qi, ri, ai] }; break; }
+                    }
+                }
+            }
+        }
+        if (hit) {
+            let gst = hit.gg > 0 ? hit.gg : (pct !== null ? pct : null);
+            if (gst === null) { const o = plain.find((v, i) => !hit.used.includes(i) && [5, 12, 18, 28].includes(v)); gst = o !== undefined ? o : 18; }
+            return { on: true, name, hsn, qty: hit.q, rate: hit.r, gst, price: '', conf: 'ok' };
+        }
+        const amt = plain[n - 1], rate = plain[n - 2];
+        const q = rate > 0 && Math.abs(Math.round(amt / rate) * rate - amt) < 1 ? Math.max(1, Math.round(amt / rate)) : 1;
+        return { on: true, name, hsn, qty: q, rate, gst: pct !== null ? pct : 18, price: '', conf: 'check' };
+    }
+
+    function parseHead(text) {
+        const h = { date: '', billNo: '', gstin: '', supplier: '' };
+        let m = text.match(/(?:invoice|bill|inv)\.?\s*(?:no|number|#)\.?\s*[:\-.]?\s*([A-Z0-9][A-Z0-9\/\-]{1,20})/i);
+        if (m) h.billNo = m[1];
+        const re = /\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/g;
+        while ((m = re.exec(text))) {
+            const d = +m[1], mo = +m[2]; let y = +m[3];
+            if (d >= 1 && d <= 31 && mo >= 1 && mo <= 12) {
+                if (y < 100) y += 2000;
+                h.date = y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0'); break;
+            }
+        }
+        const own = companies.map(c => String(c.gstin || '').toUpperCase());
+        const gl = (text.toUpperCase().match(/\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/g) || []).filter(x => !own.includes(x));
+        h.gstin = gl[0] || '';
+        const sup = h.gstin && suppliers.find(s => String(s.gstin || '').toUpperCase() === h.gstin);
+        if (sup) h.supplier = sup.name;
+        else {
+            const ln = text.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 6);
+            const f = ln.find(x => /[A-Za-z]{4,}/.test(x) && !/invoice|tax|gstin|original|duplicate|bill|cash|memo|estimate|\bph\b|mob/i.test(x));
+            if (f) h.supplier = f.replace(/[^A-Za-z0-9 &.\-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+        }
+        return h;
+    }
+
+    /* ---------- review table ---------- */
+    const unitOf = r => g('bsIncl').checked ? (+r.rate || 0) / (1 + (+r.gst || 0) / 100) : (+r.rate || 0);
+    function updRow(tr, r) {
+        const amt = round2(unitOf(r) * (+r.qty || 0) * (1 + (+r.gst || 0) / 100));
+        tr.querySelector('.a').innerText = money(amt);
+        const p = match(r.name), cell = tr.querySelector('.s');
+        cell.innerHTML = !r.name.trim() ? '' : p ? '✅ ' + esc(p.name) + ' <small>(stock ' + p.stock + ')</small>'
+            : (g('bsNew').checked ? '🆕 Naya product banega' : '⚠️ Stock mein nahi');
+        tr.style.background = r.conf !== 'ok' ? '#fff8e1' : '';
+    }
+    function totals() {
+        let tx = 0, tt = 0;
+        rows.filter(r => r.on).forEach(r => { const t = round2(unitOf(r) * (+r.qty || 0)); tx += t; tt += round2(t * (+r.gst || 0) / 100); });
+        g('bsTot').innerHTML = 'Taxable: <b>₹' + money(tx) + '</b> &nbsp; GST: <b>₹' + money(tt) + '</b> &nbsp; Bill Total: <b style="font-size:16px;">₹' + money(tx + tt) + '</b>';
+    }
+    function renderRows() {
+        const tb = g('bsBody'); tb.innerHTML = '';
+        rows.forEach((r, i) => {
+            const opts = [...new Set(GS.concat([+r.gst]))].sort((a, b) => a - b).map(v => `<option value="${v}" ${v === +r.gst ? 'selected' : ''}>${v}%</option>`).join('');
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><input type="checkbox" class="c" ${r.on ? 'checked' : ''}></td>
+                <td class="left"><input class="input-field n" list="inventoryList" value="${esc(r.name)}" style="margin-bottom:0; min-width:170px;"></td>
+                <td><input class="input-field h" value="${esc(r.hsn)}" style="margin-bottom:0; width:70px;"></td>
+                <td><input type="number" class="input-field q" min="0" step="any" value="${r.qty}" style="margin-bottom:0; width:70px;"></td>
+                <td><input type="number" class="input-field r" min="0" step="0.01" value="${r.rate}" style="margin-bottom:0; width:90px;"></td>
+                <td><select class="input-field g" style="margin-bottom:0;">${opts}</select></td>
+                <td><input type="number" class="input-field p" min="0" step="0.01" value="${r.price}" placeholder="khali=purana" style="margin-bottom:0; width:100px;"></td>
+                <td class="a right"></td><td class="s left" style="font-size:11px;"></td>
+                <td><button type="button" class="btn-danger btn-sm x">X</button></td>`;
+            const bind = (sel, key, num, evt) => tr.querySelector(sel).addEventListener(evt || 'input', e => {
+                r[key] = num ? (parseFloat(e.target.value) || 0) : e.target.value;
+                if (key !== 'price' && key !== 'on') r.conf = 'ok';
+                updRow(tr, r); totals();
+            });
+            tr.querySelector('.c').addEventListener('change', e => { r.on = e.target.checked; totals(); });
+            bind('.n', 'name'); bind('.h', 'hsn'); bind('.q', 'qty', 1); bind('.r', 'rate', 1); bind('.g', 'gst', 1, 'change');
+            tr.querySelector('.p').addEventListener('input', e => { r.price = e.target.value; });
+            tr.querySelector('.x').addEventListener('click', () => { rows.splice(i, 1); renderRows(); });
+            tb.appendChild(tr); updRow(tr, r);
+        });
+        totals();
+    }
+    ['bsIncl', 'bsNew'].forEach(id => g(id).addEventListener('change', renderRows));
+    g('bsAddRow').addEventListener('click', () => { rows.push({ on: true, name: '', hsn: '', qty: 1, rate: 0, gst: 18, price: '', conf: 'check' }); renderRows(); });
+
+    /* ---------- flow ---------- */
+    g('bsFile').addEventListener('change', async e => {
+        const files = [...e.target.files]; e.target.value = '';
+        if (!files.length) return;
+        g('bsOverlay').style.display = 'flex'; g('bsMain').style.display = 'none'; g('bsSave').style.display = 'none'; g('bsProg').style.display = 'block';
+        try {
+            raw = await ocr(files);
+        } catch (err) { prog('❌ ' + esc(err.message || err) + '<br>Dobara try karo, ya saaf aur seedhi photo lo.'); return; }
+        rows = raw.split('\n').map(parseLine).filter(Boolean);
+        const h = parseHead(raw);
+        g('bsDate').value = h.date || today();
+        g('bsBillNo').value = h.billNo || '';
+        g('bsSup').value = h.supplier || '';
+        headGstin = h.gstin || '';
+        g('bsFirm').innerHTML = companies.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+        try { const af = activeFirm(); if (af && af.name) g('bsFirm').value = af.name; } catch (x) {}
+        g('bsSupList').innerHTML = suppliers.map(s => `<option value="${esc(s.name)}">`).join('');
+        g('bsPaid').value = 0; g('bsIncl').checked = false;
+        g('bsRaw').innerText = raw;
+        if (!rows.length) rows.push({ on: true, name: '', hsn: '', qty: 1, rate: 0, gst: 18, price: '', conf: 'check' });
+        const bad = rows.filter(r => r.conf !== 'ok').length;
+        prog(rows.length > 1 || rows[0].name ? '✅ ' + rows.length + ' item mile' + (bad ? ', <b style="color:#b8860b;">' + bad + ' peeli line check karo</b>' : '') + '. Review karke Save dabao.'
+            : '⚠️ Items samajh nahi aaye. Neeche haath se bharo, ya saaf photo se dobara scan karo. Padha hua text niche "poora text" mein dekh sakte ho.');
+        g('bsMain').style.display = 'block'; g('bsSave').style.display = 'block';
+        renderRows();
+    });
+    g('bsCancel').addEventListener('click', () => { g('bsOverlay').style.display = 'none'; });
+
+    /* ---------- save ---------- */
+    g('bsSave').addEventListener('click', () => {
+        const use = rows.filter(r => r.on && r.name.trim() && +r.qty > 0);
+        if (!use.length) { toast('Kam se kam ek item (naam + qty) chahiye'); return; }
+        const doStock = g('bsStock').checked, doPur = g('bsPur').checked, doNew = g('bsNew').checked, doCost = g('bsCost').checked;
+        if (!doStock && !doPur) { toast('Stock ya Purchase mein se kuch ek chuno'); return; }
+        const date = g('bsDate').value || today(), firm = g('bsFirm').value, billNo = g('bsBillNo').value.trim(), supName = g('bsSup').value.trim();
+        if (doPur && billNo && purchases.some(p => p.billNo === billNo && norm(p.supplier) === norm(supName)) &&
+            !confirm('Is supplier ka bill no. ' + billNo + ' pehle se save hai. Phir bhi save karein?')) return;
+
+        let taxable = 0, tax = 0;
+        const made = [], serial = [];
+        use.forEach(r => {
+            const gs = +r.gst || 0, unit = unitOf(r), tx = round2(unit * r.qty);
+            taxable += tx; tax += round2(tx * gs / 100);
+            if (!doStock) return;
+            let p = match(r.name);
+            if (!p) {
+                if (!doNew) return;
+                p = { name: r.name.trim(), barcode: '', hsn: r.hsn || '', price: round2(+r.price || unit), gst: gs, stock: 0, cost: 0 };
+                inventory.push(p); made.push(p.name);
+            } else if (+r.price > 0) p.price = +r.price;
+            if (doCost) p.cost = round2(unit);
+            if (!p.hsn && r.hsn) p.hsn = r.hsn;
+            p.stock = r3((parseFloat(p.stock) || 0) + r.qty);
+            if (p.track) {
+                p.batches = p.batches || [];
+                const no = billNo || ('BILL-' + date);
+                const b = p.batches.find(x => x.no === no);
+                if (b) b.qty = r3(b.qty + r.qty); else p.batches.push({ no, exp: '', qty: r.qty });
+            }
+            if (p.serial) serial.push(p.name);
+            stockLog.push({ date: today(), product: p.name, change: r.qty, balance: p.stock, reason: 'Bill scan' + (billNo ? ' ' + billNo : '') });
+        });
+
+        let purMsg = '';
+        if (doPur) {
+            let sup = null;
+            if (supName) {
+                sup = suppliers.find(s => norm(s.name) === norm(supName)) || (headGstin && suppliers.find(s => String(s.gstin || '').toUpperCase() === headGstin));
+                if (!sup) { sup = { id: uid(), seq: nextSeq(), name: supName, phone: '', gstin: headGstin, address: '' }; suppliers.push(sup); }
+            }
+            const total = round2(taxable + tax), paid = parseFloat(g('bsPaid').value) || 0;
+            const rec = {
+                id: uid(), seq: nextSeq(), date, firm, supplierId: sup ? sup.id : '', supplier: sup ? sup.name : 'Cash / Direct', billNo,
+                desc: 'Bill scan (' + use.length + ' items): ' + use.slice(0, 3).map(r => r.name.trim()).join(', ') + (use.length > 3 ? '...' : ''),
+                taxable: round2(taxable), gstRate: taxable > 0 ? round2(tax / taxable * 100) : 0, tax: round2(tax), total, payments: []
+            };
+            if (paid > 0) rec.payments.push({ date, amount: round2(paid), mode: g('bsMode').value, note: 'Bill ke saath' });
+            recalcPay(rec);
+            purchases.push(rec);
+            purMsg = ' Purchase ₹' + money(total) + ' bani.';
+        }
+        saveAll(); renderAll();
+        g('bsOverlay').style.display = 'none';
+        toast('✅ Save ho gaya.' + (doStock ? ' ' + use.length + ' item stock mein.' : '') + (made.length ? ' ' + made.length + ' naya product bana (bikri bhaav check kar lo).' : '') + purMsg);
+        if (serial.length) setTimeout(() => toast('⚠️ Serial/IMEI wale product: ' + serial.join(', ') + '. Unke serial Stock tab mein 🔢 Serials se add karo.'), 3800);
+    });
+})();
+</script>
 </body>
 </html>
 
