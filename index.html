@@ -5899,6 +5899,223 @@ function exportRegisterCsv() {
     window.renderExpenseTable();
 })();
 </script>
+    <script>
+/* ===== PATCH 18: Bina invoice daily payment (on account / advance) ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    if (!g('dcAdd') || !g('dcBody')) return;   // Patch 16 hona zaroori hai
+
+    /* ---------- data: receipts collection ---------- */
+    let receipts = [];
+    COLL_KEYS.push('receipts'); DATA_KEYS.push('receipts');
+    const oGet = window.getData;
+    window.getData = function () { const d = oGet.apply(this, arguments); d.receipts = receipts; return d; };
+    const oSet = window.setData;
+    window.setData = function (d) { oSet.apply(this, arguments); receipts = d.receipts || []; receipts.forEach(r => { r.amount = +r.amount || 0; r.adj = +r.adj || 0; }); };
+
+    const unadj = r => round2((+r.amount || 0) - (+r.adj || 0));
+    const nm = s => String(s || '').trim().toLowerCase();
+
+    // customer balance: invoice baaki minus bina-invoice advance
+    const oCB = window.customerBalance;
+    window.customerBalance = function (name) {
+        const adv = receipts.filter(r => nm(r.customer) === nm(name)).reduce((s, r) => s + unadj(r), 0);
+        return oCB.apply(this, arguments) - adv;
+    };
+
+    /* ---------- form: type dropdown + firm ---------- */
+    g('dcCust').closest('.row-flex').insertAdjacentHTML('beforebegin', `
+    <div class="row-flex" style="margin-top:6px;">
+        <div style="flex:2;"><label>Kaise lagani hai</label>
+            <select id="dcType" class="input-field">
+                <option value="acc">Bina invoice (on account / advance)</option>
+                <option value="inv">Pending invoice se kaato</option>
+            </select></div>
+        <div><label>Firm</label><select id="dcAddFirm" class="input-field"></select></div>
+    </div>`);
+
+    // purane listeners hatao (naye banayenge)
+    ['dcAdd', 'dcPrint', 'dcCust'].forEach(id => { const el = g(id), c = el.cloneNode(true); el.replaceWith(c); });
+
+    const pendingOf = name => invoices.filter(i => nm(i.customer) === nm(name) && i.balance > 0)
+        .sort((a, b) => (a.date || '').localeCompare(b.date || '') || (a.seq || 0) - (b.seq || 0));
+
+    function fillLists() {
+        const fs = g('dcAddFirm'), prev = fs.value;
+        fs.innerHTML = companies.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+        if (prev && [...fs.options].some(o => o.value === prev)) fs.value = prev;
+        else { const af = (typeof activeFirm === 'function' ? activeFirm() : companies[0]) || {}; if (af.name) fs.value = af.name; }
+        const m = {};
+        customers.forEach(c => { m[nm(c.name)] = c.name; });
+        invoices.forEach(i => { m[nm(i.customer)] = i.customer; });
+        receipts.forEach(r => { m[nm(r.customer)] = r.customer; });
+        g('dcCustList').innerHTML = Object.values(m).map(n => `<option value="${esc(n)}">`).join('');
+    }
+
+    function hint() {
+        const name = g('dcCust').value.trim();
+        if (!name) { g('dcHint').innerText = ''; return; }
+        const p = pendingOf(name), tot = p.reduce((s, i) => s + i.balance, 0);
+        const adv = receipts.filter(r => nm(r.customer) === nm(name)).reduce((s, r) => s + unadj(r), 0);
+        g('dcHint').innerHTML = `<b>${esc(name)}</b>: pending invoice ${p.length} (baaki <b style="color:#b30000;">₹${money(tot)}</b>)` +
+            (adv > 0 ? ` | bina-invoice advance jama <b style="color:green;">₹${money(adv)}</b>` : '') +
+            (g('dcType').value === 'acc' ? '<br>Ye payment kisi invoice se nahi judegi. Baad mein list mein "Invoice se jodo" se laga sakte ho.' : '');
+    }
+
+    /* ---------- save ---------- */
+    function addPayment() {
+        const name = g('dcCust').value.trim(), amt = round2(parseFloat(g('dcAmt').value) || 0);
+        if (!name) { toast('Customer ka naam daalo'); return; }
+        if (!(amt > 0)) { toast('Amount daalo'); return; }
+        const date = g('dcDate').value || today(), mode = g('dcMode').value, note = g('dcNote').value.trim();
+
+        if (g('dcType').value === 'acc') {
+            const cu = customers.find(c => nm(c.name) === nm(name));
+            const iv = invoices.find(i => nm(i.customer) === nm(name) && i.phone);
+            receipts.push({ id: uid(), seq: nextSeq(), firm: g('dcAddFirm').value, customer: name, phone: (cu && cu.phone) || (iv && iv.phone) || '',
+                date, amount: amt, mode, note, adj: 0 });
+            saveAll(); renderAll();
+            g('dcAmt').value = ''; g('dcNote').value = ''; hint(); render();
+            toast('₹' + money(amt) + ' mil gaye (bina invoice)');
+            return;
+        }
+
+        const pend = pendingOf(name);
+        if (!pend.length) { toast('Is customer ka koi pending invoice nahi. "Bina invoice" chuno.'); return; }
+        const tot = round2(pend.reduce((s, i) => s + i.balance, 0));
+        if (amt > tot + 0.01) { toast('Amount baaki (₹' + money(tot) + ') se zyada hai. "Bina invoice" mode use karo.'); return; }
+        let left = amt; const used = [];
+        pend.forEach(inv => {
+            if (left <= 0) return;
+            const take = round2(Math.min(left, inv.balance));
+            inv.payments.push({ date, amount: take, mode, note: note || 'Daily payment' });
+            recalcPay(inv); left = round2(left - take); used.push(inv.invNumber);
+        });
+        saveAll(); renderAll();
+        g('dcAmt').value = ''; g('dcNote').value = ''; hint(); render();
+        toast('₹' + money(amt) + ' mil gaye. Invoice: ' + used.join(', '));
+    }
+
+    function adjust(r) {
+        const pend = pendingOf(r.customer);
+        if (!pend.length) { toast('Is customer ka koi pending invoice nahi hai'); return; }
+        const tot = pend.reduce((s, i) => s + i.balance, 0);
+        const take0 = round2(Math.min(unadj(r), tot));
+        if (!confirm(`${r.customer}: ₹${money(take0)} sabse purane pending invoice par laga dein?`)) return;
+        let left = take0; const used = [];
+        pend.forEach(inv => {
+            if (left <= 0) return;
+            const t = round2(Math.min(left, inv.balance));
+            inv.payments.push({ date: today(), amount: t, mode: r.mode, note: 'Advance adjust (' + fmtDate(r.date) + ')', rcId: r.id });
+            recalcPay(inv); left = round2(left - t); used.push(inv.invNumber);
+        });
+        r.adj = round2((+r.adj || 0) + take0);
+        saveAll(); renderAll(); render();
+        toast('Invoice par lag gaye: ' + used.join(', '));
+    }
+
+    /* ---------- report render (Patch 16 ka render overwrite) ---------- */
+    const MODES = ['Cash', 'UPI', 'Bank', 'Cheque'];
+    function render() {
+        fillLists();
+        const f = g('dcFrom').value, t = g('dcTo').value, firm = g('dcFirm').value;
+        const inR = d => (!f || d >= f) && (!t || d <= t);
+        const list = [];
+        invoices.forEach(inv => {
+            if (firm && inv.firm !== firm) return;
+            (inv.payments || []).forEach(p => {
+                if (p.rcId) return;                       // receipt ke zariye pehle hi gina ja chuka
+                const d = p.date || inv.date;
+                if (inR(d)) list.push({ d, firm: inv.firm, no: inv.invNumber, cust: inv.customer, mode: p.mode, amt: +p.amount || 0, note: p.note || '' });
+            });
+        });
+        receipts.forEach(r => {
+            if (firm && r.firm !== firm) return;
+            if (inR(r.date)) list.push({ d: r.date, firm: r.firm, no: '', cust: r.customer, mode: r.mode, amt: +r.amount || 0, note: r.note || '', r });
+        });
+        list.sort((a, b) => b.d.localeCompare(a.d));
+
+        const byMode = { Cash: 0, UPI: 0, Bank: 0, Cheque: 0 };
+        let total = 0, accTotal = 0; const days = {};
+        list.forEach(x => {
+            const md = MODES.includes(x.mode) ? x.mode : 'Cash';
+            total += x.amt; byMode[md] += x.amt; if (x.r) accTotal += x.amt;
+            const dy = days[x.d] || (days[x.d] = { n: 0, Cash: 0, UPI: 0, Bank: 0, Cheque: 0, t: 0 });
+            dy.n++; dy[md] += x.amt; dy.t += x.amt;
+        });
+        const exps = expenses.filter(e => inR(e.date) && (!firm || e.firm === firm));
+        const expTotal = exps.reduce((s, e) => s + e.amount, 0);
+        const expCash = exps.filter(e => e.mode === 'Cash').reduce((s, e) => s + e.amount, 0);
+
+        const card = (h, v, c) => `<div class="stat-card"><h4>${h}</h4><div style="color:${c || '#222'};">${v}</div></div>`;
+        g('dcCards').innerHTML =
+            card('Total Received', '₹' + money(total), 'green') +
+            card('Cash', '₹' + money(byMode.Cash)) + card('UPI', '₹' + money(byMode.UPI)) +
+            card('Bank', '₹' + money(byMode.Bank)) + card('Cheque', '₹' + money(byMode.Cheque)) +
+            card('Bina invoice wali payment', '₹' + money(accTotal)) +
+            card('Kharcha (is period ka)', '₹' + money(expTotal), '#b30000') +
+            card('Cash in hand (Cash aaya − Cash kharcha)', '₹' + money(byMode.Cash - expCash), byMode.Cash - expCash >= 0 ? 'green' : 'red');
+
+        const db = g('dcDayBody'); db.innerHTML = '';
+        Object.keys(days).sort().reverse().forEach(k => {
+            const d = days[k], tr = document.createElement('tr');
+            tr.innerHTML = `<td><b>${fmtDate(k)}</b></td><td>${d.n}</td><td class="right">${money(d.Cash)}</td><td class="right">${money(d.UPI)}</td><td class="right">${money(d.Bank)}</td><td class="right">${money(d.Cheque)}</td><td class="right"><b>${money(d.t)}</b></td>`;
+            db.appendChild(tr);
+        });
+        if (!Object.keys(days).length) db.innerHTML = '<tr><td colspan="7">Is period mein koi payment nahi aayi</td></tr>';
+
+        const hd = g('dcBody').closest('table').querySelector('thead tr');
+        if (hd && hd.cells.length === 7) hd.insertAdjacentHTML('beforeend', '<th class="no-print">Action</th>');
+        const tb = g('dcBody'); tb.innerHTML = '';
+        list.forEach(x => {
+            const tr = document.createElement('tr');
+            let status = '', act = '';
+            if (x.r) {
+                const u = unadj(x.r);
+                status = u <= 0 ? '<br><small style="color:#2b8a3e;">Invoice par lag chuki</small>'
+                    : `<br><small style="color:#d9480f;">Jama advance ₹${money(u)}${x.r.adj > 0 ? ' (₹' + money(x.r.adj) + ' lag chuki)' : ''}</small>`;
+                if (u > 0) act += '<button type="button" class="btn-success btn-sm aj">Invoice se jodo</button> ';
+                if (!(x.r.adj > 0)) act += '<button type="button" class="btn-danger btn-sm dl">Delete</button>';
+            }
+            tr.innerHTML = `<td>${fmtDate(x.d)}</td><td>${esc(x.firm)}</td><td>${x.no ? esc(x.no) : '<i style="color:#555;">Bina invoice</i>'}</td><td class="left">${esc(x.cust)}</td><td>${esc(x.mode)}</td>
+                <td class="right" style="font-weight:bold; color:${x.amt < 0 ? '#b30000' : 'green'};">${money(x.amt)}${status}</td><td class="left">${esc(x.note)}</td><td class="no-print">${act}</td>`;
+            const aj = tr.querySelector('.aj'), dl = tr.querySelector('.dl');
+            if (aj) aj.addEventListener('click', () => adjust(x.r));
+            if (dl) dl.addEventListener('click', () => {
+                if (!confirm('Ye bina-invoice payment delete karein?')) return;
+                receipts = receipts.filter(r => r.id !== x.r.id); saveAll(); renderAll(); render();
+            });
+            tb.appendChild(tr);
+        });
+        if (!list.length) tb.innerHTML = '<tr><td colspan="8">Koi payment nahi</td></tr>';
+    }
+
+    function printReport() {
+        render();
+        const f = g('dcFrom').value, t = g('dcTo').value;
+        const strip = tbl => { const c = tbl.cloneNode(true); c.querySelectorAll('.no-print').forEach(x => x.remove()); return c.outerHTML; };
+        const html = `<p style="font-size:13px;">Period: <b>${f ? fmtDate(f) : 'shuru se'}</b> se <b>${t ? fmtDate(t) : 'aaj tak'}</b>${g('dcFirm').value ? ' | Firm: <b>' + esc(g('dcFirm').value) + '</b>' : ''}</p>` +
+            g('dcCards').outerHTML + '<h4>Din-wise</h4>' + strip(g('dcDayBody').closest('table')) + '<h4>Saari payments</h4>' + strip(g('dcBody').closest('table'));
+        showInfo('Payment Received Report', html);
+        setTimeout(() => printMode('info'), 300);
+    }
+
+    /* ---------- wiring ---------- */
+    g('dcAdd').addEventListener('click', addPayment);
+    g('dcPrint').addEventListener('click', printReport);
+    g('dcCust').addEventListener('input', hint);
+    g('dcCust').addEventListener('change', hint);
+    g('dcType').addEventListener('change', hint);
+    ['dcFrom', 'dcTo', 'dcFirm'].forEach(id => g(id).addEventListener('change', render));
+    document.querySelectorAll('.dc-r').forEach(b => b.addEventListener('click', render));   // Patch 16 ka range set hone ke baad
+
+    const oSw = window.switchTab;
+    window.switchTab = function (tabID) {
+        oSw.apply(this, arguments);
+        if (tabID === 'collection') render();
+    };
+})();
+</script>
 </body>
 </html>
 
