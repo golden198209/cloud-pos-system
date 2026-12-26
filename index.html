@@ -6667,6 +6667,341 @@ function exportRegisterCsv() {
     g('scClose').addEventListener('click', stopScan);
 })();
 </script>
+    <script>
+/* ===== PATCH 21: AI Bill Scan (Gemini) -> review -> stock + purchase ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    const KEY = 'gs_gemini_key', MODEL = 'gs_gemini_model';
+    const getKey = () => localStorage.getItem(KEY) || '';
+    const getModel = () => localStorage.getItem(MODEL) || 'gemini-flash-latest';
+    const GS = [0, 5, 12, 18, 28];
+    let rows = [], headGstin = '', billTotal = 0;
+
+    /* ---------- UI ---------- */
+    const box = `<div class="box-section no-print" style="background:#eef6ff; border-color:#4a90d9;">
+        <b>🤖 AI se Bill Scan (sabse sahi padhta hai)</b>
+        <div style="font-size:12px; color:#234; margin:4px 0 8px 0;">Bill ki photo ya PDF do. AI items, rate, GST sab padh lega. Aap sirf check karke save karo.</div>
+        <button type="button" class="btn-info ai-open">🤖 AI se Bill Scan karo</button></div>`;
+    g('inventoryPanel').querySelector('h3').insertAdjacentHTML('afterend', box);
+    const ph = g('purchasesPanel').querySelectorAll('h3')[1];
+    (ph || g('purchasesPanel').querySelector('h3')).insertAdjacentHTML('afterend', box);
+
+    g('settingsPanel').insertAdjacentHTML('beforeend', `
+    <div class="box-section">
+        <h4 style="margin-top:0;">🤖 AI Bill Scan (Gemini key)</h4>
+        <p style="font-size:12px; color:#555;">Key <b>aistudio.google.com/apikey</b> se banti hai. Ye key sirf is device ke browser mein rehti hai (cloud ya code mein nahi jati).</p>
+        <input type="password" id="aiKey" class="input-field" placeholder="Gemini API key (AIza...)">
+        <input type="text" id="aiModel" class="input-field" placeholder="Model (khali chhodo to apne aap chuna jaayega)">
+        <button type="button" id="aiKeySave" class="btn-success">Save</button>
+        <button type="button" id="aiKeyTest" class="btn-info">Test karo</button>
+        <button type="button" id="aiKeyClear" class="btn-danger">Key hatao</button>
+    </div>`);
+    g('aiKey').value = getKey(); g('aiModel').value = localStorage.getItem(MODEL) || '';
+
+    document.body.insertAdjacentHTML('beforeend', `
+    <input type="file" id="aiFile" accept="image/*,application/pdf" multiple style="display:none;">
+    <datalist id="aiSupList"></datalist>
+    <div id="aiOv" class="overlay" style="z-index:3750;">
+        <div class="modal-box" style="width:1100px; max-width:98%;">
+            <h3 style="margin-top:0;">🤖 AI Bill Scan: Review karke Save karo</h3>
+            <div id="aiProg" style="font-size:13px; padding:10px; background:#f1f3f5; border-radius:5px;"></div>
+            <div id="aiMain" style="display:none;">
+                <div class="row-flex">
+                    <div><label>Bill ki date</label><input type="date" id="aiDate" class="input-field"></div>
+                    <div><label>Firm</label><select id="aiFirm" class="input-field"></select></div>
+                    <div style="flex:2;"><label>Supplier</label><input id="aiSup" class="input-field" list="aiSupList"></div>
+                    <div><label>Bill No.</label><input id="aiBillNo" class="input-field"></div>
+                </div>
+                <div style="font-size:13px; line-height:1.9; margin-bottom:6px;">
+                    <label><input type="checkbox" id="aiStock" checked> Stock mein add karo</label> &nbsp;
+                    <label><input type="checkbox" id="aiPur" checked> Purchase entry banao</label> &nbsp;
+                    <label><input type="checkbox" id="aiNew" checked> Naye products bana do</label> &nbsp;
+                    <label><input type="checkbox" id="aiCost" checked> Kharid bhaav update karo</label> &nbsp;
+                    <label><input type="checkbox" id="aiIncl"> Bill ka rate GST ke <b>saath</b> hai</label>
+                </div>
+                <div id="aiWarn" style="font-size:12px; color:#b30000; margin-bottom:6px;"></div>
+                <div class="table-wrap"><table class="items-table">
+                    <thead><tr><th>✓</th><th class="left">Item</th><th>HSN</th><th>Qty</th><th>Rate ₹</th><th>GST %</th><th>Bill ka amount</th><th>Bikri bhaav ₹ (optional)</th><th class="left">Stock mein</th><th></th></tr></thead>
+                    <tbody id="aiBody"></tbody></table></div>
+                <button type="button" id="aiAdd" class="btn-success btn-sm" style="margin-top:6px;">+ Item jodo</button>
+                <div id="aiTot" style="text-align:right; font-size:14px; margin:8px 0;"></div>
+                <div class="row-flex">
+                    <div><label>Abhi supplier ko diya (₹)</label><input type="number" id="aiPaid" class="input-field" min="0" step="0.01" value="0"></div>
+                    <div><label>Mode</label><select id="aiMode" class="input-field"><option>Cash</option><option>UPI</option><option>Bank</option><option>Cheque</option></select></div>
+                </div>
+                <p style="font-size:12px; color:#7a5a00; margin:0 0 8px 0;">⚠️ AI bhi galti kar sakta hai. Peeli lines aur total zaroor check karo.</p>
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" id="aiSave" class="btn-success" style="flex:2; display:none;">💾 Save (Stock + Purchase)</button>
+                <button type="button" id="aiCancel" class="btn-danger" style="flex:1;">Band karo</button>
+            </div>
+        </div>
+    </div>`);
+
+    /* ---------- key / model ---------- */
+    g('aiKeySave').addEventListener('click', () => {
+        localStorage.setItem(KEY, g('aiKey').value.trim());
+        const m = g('aiModel').value.trim();
+        if (m) localStorage.setItem(MODEL, m); else localStorage.removeItem(MODEL);
+        toast('Save ho gaya');
+    });
+    g('aiKeyClear').addEventListener('click', () => { localStorage.removeItem(KEY); localStorage.removeItem(MODEL); g('aiKey').value = ''; g('aiModel').value = ''; toast('Key hata di'); });
+
+    async function gem(model, parts, plain) {
+        const body = { contents: [{ role: 'user', parts }], generationConfig: { temperature: 0 } };
+        if (!plain) body.generationConfig.responseMimeType = 'application/json';
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model.replace(/^models\//, '')) + ':generateContent?key=' + encodeURIComponent(getKey()), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { const e = new Error((j.error && j.error.message) || ('HTTP ' + r.status)); e.status = r.status; throw e; }
+        const c = j.candidates && j.candidates[0];
+        const t = ((c && c.content && c.content.parts) || []).map(p => p.text || '').join('');
+        if (!t) throw new Error('AI ne jawab nahi diya (photo khali ya blocked ho sakti hai)');
+        return t;
+    }
+    async function pickModel() {
+        const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(getKey()));
+        const j = await r.json();
+        const list = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent') && /flash/i.test(m.name) && !/lite|image|tts|live|audio|embedding|thinking|exp/i.test(m.name));
+        const ver = n => { const m = /gemini-(\d+(?:\.\d+)?)/.exec(n); return m ? parseFloat(m[1]) : 0; };
+        list.sort((a, b) => (/preview/i.test(a.name) - /preview/i.test(b.name)) || (ver(b.name) - ver(a.name)));
+        if (!list.length) throw new Error('Koi Gemini model nahi mila. Key check karo.');
+        const name = list[0].name.replace(/^models\//, '');
+        localStorage.setItem(MODEL, name); g('aiModel').value = name;
+        return name;
+    }
+    async function ask(parts, plain) {
+        try { return await gem(getModel(), parts, plain); }
+        catch (e) {
+            if (e.status === 404 || /not found|not supported/i.test(e.message)) { const m = await pickModel(); return await gem(m, parts, plain); }
+            throw e;
+        }
+    }
+    g('aiKeyTest').addEventListener('click', async () => {
+        if (!g('aiKey').value.trim()) { toast('Pehle key daalo'); return; }
+        localStorage.setItem(KEY, g('aiKey').value.trim());
+        const m = g('aiModel').value.trim(); if (m) localStorage.setItem(MODEL, m);
+        toast('Test ho raha hai...');
+        try { await ask([{ text: 'Reply with the single word OK' }], true); toast('✅ Key sahi hai. Model: ' + getModel()); }
+        catch (e) { toast('❌ ' + errText(e)); }
+    });
+    function errText(e) {
+        const m = String(e && e.message || e);
+        if (/API key not valid|API_KEY_INVALID/i.test(m)) return 'API key galat hai. Dobara copy karke Settings mein daalo.';
+        if (e.status === 429 || /quota|exhausted|rate/i.test(m)) return 'Aaj ki free limit khatam ho gayi ya bahut jaldi-jaldi request gayi. Thodi der baad try karo.';
+        if (e.status === 403) return 'Key ko is kaam ki permission nahi hai (' + m + ')';
+        if (/Failed to fetch|NetworkError/i.test(m)) return 'Internet check karo.';
+        return m;
+    }
+
+    /* ---------- helpers ---------- */
+    const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const r3 = n => Math.round((+n || 0) * 1000) / 1000;
+    const words = s => new Set(String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+    function match(name) {
+        const n = norm(name); if (!n) return null;
+        let p = inventory.find(x => norm(x.name) === n); if (p) return p;
+        if (n.length >= 4) { p = inventory.find(x => { const m = norm(x.name); return m.length >= 4 && (m.includes(n) || n.includes(m)); }); if (p) return p; }
+        const w = words(name); let best = null, bs = 0;
+        inventory.forEach(x => { const v = words(x.name); let i = 0; w.forEach(t => { if (v.has(t)) i++; }); const s = i / (w.size + v.size - i || 1); if (s > bs) { bs = s; best = x; } });
+        return bs >= 0.6 ? best : null;
+    }
+    const prog = t => { g('aiProg').innerHTML = t; };
+    function toPart(file) {
+        return new Promise((res, rej) => {
+            if (file.type === 'application/pdf') {
+                if (file.size > 14 * 1024 * 1024) return rej(new Error('PDF bahut badi hai (14 MB se kam rakho)'));
+                const fr = new FileReader();
+                fr.onload = () => res({ inline_data: { mime_type: 'application/pdf', data: String(fr.result).split(',')[1] } });
+                fr.onerror = () => rej(new Error('PDF padh nahi paaye'));
+                fr.readAsDataURL(file); return;
+            }
+            const img = new Image(), u = URL.createObjectURL(file);
+            img.onload = () => {
+                const s = Math.min(1, 1800 / Math.max(img.width, img.height));
+                const c = document.createElement('canvas');
+                c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+                const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+                URL.revokeObjectURL(u);
+                res({ inline_data: { mime_type: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.88).split(',')[1] } });
+            };
+            img.onerror = () => { URL.revokeObjectURL(u); rej(new Error('Image khul nahi paayi')); };
+            img.src = u;
+        });
+    }
+    function buildPrompt() {
+        const mine = companies.map(c => c.name + (c.gstin ? ' (GSTIN ' + c.gstin + ')' : '')).join('; ');
+        return 'You are reading an Indian supplier purchase bill/invoice (photo or PDF). Extract it as JSON only, exactly in this shape:\n' +
+            '{"supplier_name":string|null,"supplier_gstin":string|null,"bill_no":string|null,"date":"YYYY-MM-DD"|null,"prices_include_gst":boolean,"grand_total":number|null,' +
+            '"items":[{"name":string,"hsn":string|null,"qty":number,"unit":string|null,"rate":number,"gst_percent":number,"amount":number|null}]}\n' +
+            'Rules: The supplier is the SELLER who issued the bill (not the buyer; the buyer may be one of: ' + mine + '). ' +
+            'List EVERY product row in order, do not skip or merge rows, do not include totals, tax summary, bank or transport rows. ' +
+            '"rate" is the per-unit price exactly as printed in the rate/price column. "qty" is a number. ' +
+            '"gst_percent" is the TOTAL GST on that item (CGST% + SGST% added together, or IGST%); if not printed for the row use the bill\'s common rate, else 18. ' +
+            '"amount" is that row\'s line amount exactly as printed. Set prices_include_gst true only if the bill clearly says rates are inclusive of GST. ' +
+            'Read numbers carefully (Indian formats like 1,25,000.00). Use null when unreadable; never invent values. Keep item names as written on the bill.';
+    }
+    function parseJson(t) {
+        t = String(t).replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+        try { return JSON.parse(t); } catch (e) {}
+        const m = t.match(/\{[\s\S]*\}/); if (m) return JSON.parse(m[0]);
+        throw new Error('AI ka jawab samajh nahi aaya, dobara try karo');
+    }
+    function chk(q, r, gs, a) {
+        if (!a) return q > 0 && r > 0 ? 'ok' : 'check';
+        const tol = Math.max(1, a * 0.01);
+        return (Math.abs(q * r * (1 + gs / 100) - a) <= tol || Math.abs(q * r - a) <= tol) ? 'ok' : 'check';
+    }
+
+    /* ---------- review table ---------- */
+    const unitOf = r => g('aiIncl').checked ? (+r.rate || 0) / (1 + (+r.gst || 0) / 100) : (+r.rate || 0);
+    function updRow(tr, r) {
+        const p = match(r.name), cell = tr.querySelector('.s');
+        cell.innerHTML = !r.name.trim() ? '' : p ? '✅ ' + esc(p.name) + ' <small>(stock ' + p.stock + ')</small>' : (g('aiNew').checked ? '🆕 Naya product banega' : '⚠️ Stock mein nahi');
+        tr.style.background = r.conf !== 'ok' ? '#fff8e1' : '';
+    }
+    function totals() {
+        let tx = 0, tt = 0;
+        rows.filter(r => r.on).forEach(r => { const t = round2(unitOf(r) * (+r.qty || 0)); tx += t; tt += round2(t * (+r.gst || 0) / 100); });
+        const tot = tx + tt;
+        g('aiTot').innerHTML = 'Taxable: <b>₹' + money(tx) + '</b> &nbsp; GST: <b>₹' + money(tt) + '</b> &nbsp; Total: <b style="font-size:16px;">₹' + money(tot) + '</b>' + (billTotal ? ' &nbsp; <span style="color:#555;">Bill par total: ₹' + money(billTotal) + '</span>' : '');
+        g('aiWarn').innerText = (billTotal && Math.abs(tot - billTotal) > Math.max(2, billTotal * 0.02))
+            ? '⚠️ Upar ka total bill ke total se ' + money(Math.abs(tot - billTotal)) + ' alag hai. Koi item chhoota ya galat ho sakta hai (discount ya round-off bhi wajah ho sakta hai).' : '';
+    }
+    function renderRows() {
+        const tb = g('aiBody'); tb.innerHTML = '';
+        rows.forEach((r, i) => {
+            const opts = [...new Set(GS.concat([+r.gst]))].sort((a, b) => a - b).map(v => `<option value="${v}" ${v === +r.gst ? 'selected' : ''}>${v}%</option>`).join('');
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><input type="checkbox" class="c" ${r.on ? 'checked' : ''}></td>
+                <td class="left"><input class="input-field n" list="inventoryList" value="${esc(r.name)}" style="margin-bottom:0; min-width:180px;"></td>
+                <td><input class="input-field h" value="${esc(r.hsn)}" style="margin-bottom:0; width:70px;"></td>
+                <td><input type="number" class="input-field q" min="0" step="any" value="${r.qty}" style="margin-bottom:0; width:70px;"></td>
+                <td><input type="number" class="input-field r" min="0" step="0.01" value="${r.rate}" style="margin-bottom:0; width:90px;"></td>
+                <td><select class="input-field g" style="margin-bottom:0;">${opts}</select></td>
+                <td class="right">${r.amt ? money(r.amt) : '-'}</td>
+                <td><input type="number" class="input-field p" min="0" step="0.01" value="${r.price}" placeholder="khali=purana" style="margin-bottom:0; width:100px;"></td>
+                <td class="s left" style="font-size:11px;"></td>
+                <td><button type="button" class="btn-danger btn-sm x">X</button></td>`;
+            const bind = (sel, key, num, evt) => tr.querySelector(sel).addEventListener(evt || 'input', e => {
+                r[key] = num ? (parseFloat(e.target.value) || 0) : e.target.value;
+                r.conf = chk(+r.qty, +r.rate, +r.gst, +r.amt); updRow(tr, r); totals();
+            });
+            tr.querySelector('.c').addEventListener('change', e => { r.on = e.target.checked; totals(); });
+            bind('.n', 'name'); bind('.h', 'hsn'); bind('.q', 'qty', 1); bind('.r', 'rate', 1); bind('.g', 'gst', 1, 'change');
+            tr.querySelector('.p').addEventListener('input', e => { r.price = e.target.value; });
+            tr.querySelector('.x').addEventListener('click', () => { rows.splice(i, 1); renderRows(); });
+            tb.appendChild(tr); updRow(tr, r);
+        });
+        totals();
+    }
+    ['aiIncl', 'aiNew'].forEach(id => g(id).addEventListener('change', renderRows));
+    g('aiAdd').addEventListener('click', () => { rows.push({ on: true, name: '', hsn: '', qty: 1, rate: 0, gst: 18, amt: 0, price: '', conf: 'check' }); renderRows(); });
+
+    /* ---------- flow ---------- */
+    document.querySelectorAll('.ai-open').forEach(b => b.addEventListener('click', () => {
+        if (!getKey()) {
+            const k = prompt('Gemini API key paste karo.\n(Free key: aistudio.google.com/apikey par Google login karke "Create API key" dabao)');
+            if (!k || !k.trim()) return;
+            localStorage.setItem(KEY, k.trim()); g('aiKey').value = k.trim();
+        }
+        g('aiFile').click();
+    }));
+    g('aiCancel').addEventListener('click', () => { g('aiOv').style.display = 'none'; });
+    g('aiFile').addEventListener('change', async e => {
+        const files = [...e.target.files]; e.target.value = '';
+        if (!files.length) return;
+        g('aiOv').style.display = 'flex'; g('aiMain').style.display = 'none'; g('aiSave').style.display = 'none';
+        let data;
+        try {
+            prog('⏳ Photo taiyar ho rahi hai...');
+            const parts = [{ text: buildPrompt() }];
+            for (const f of files) parts.push(await toPart(f));
+            prog('🤖 AI bill padh raha hai (10-30 second lag sakte hain)...');
+            data = parseJson(await ask(parts, false));
+        } catch (err) { prog('❌ ' + esc(errText(err)) + '<br>Settings mein key aur model check karo, ya saaf photo se dobara try karo.'); return; }
+
+        const items = Array.isArray(data.items) ? data.items : [];
+        rows = items.filter(it => it && it.name).map(it => {
+            const q = +it.qty || 0, rt = +it.rate || 0, gs = it.gst_percent == null ? 18 : (+it.gst_percent || 0), am = +it.amount || 0;
+            return { on: true, name: String(it.name).trim(), hsn: String(it.hsn || '').replace(/\D/g, ''), qty: q, rate: rt, gst: gs, amt: am, price: '', conf: chk(q, rt, gs, am) };
+        });
+        billTotal = +data.grand_total || 0;
+        headGstin = String(data.supplier_gstin || '').toUpperCase().replace(/\s/g, '');
+        const sup = headGstin && suppliers.find(s => String(s.gstin || '').toUpperCase() === headGstin);
+        g('aiDate').value = /^\d{4}-\d{2}-\d{2}$/.test(data.date || '') ? data.date : today();
+        g('aiBillNo').value = data.bill_no || '';
+        g('aiSup').value = sup ? sup.name : (data.supplier_name || '');
+        g('aiFirm').innerHTML = companies.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+        try { const af = activeFirm(); if (af && af.name) g('aiFirm').value = af.name; } catch (x) {}
+        g('aiSupList').innerHTML = suppliers.map(s => `<option value="${esc(s.name)}">`).join('');
+        g('aiPaid').value = 0; g('aiIncl').checked = !!data.prices_include_gst;
+        if (!rows.length) rows.push({ on: true, name: '', hsn: '', qty: 1, rate: 0, gst: 18, amt: 0, price: '', conf: 'check' });
+        const bad = rows.filter(r => r.conf !== 'ok').length;
+        prog(items.length ? '✅ ' + rows.length + ' item mile' + (bad ? ', <b style="color:#b8860b;">' + bad + ' peeli line check karo</b>' : '') + '. Review karke Save dabao.'
+            : '⚠️ AI ko items nahi mile. Saaf, poori aur seedhi photo se dobara try karo, ya neeche haath se bharo.');
+        g('aiMain').style.display = 'block'; g('aiSave').style.display = 'block';
+        renderRows();
+    });
+
+    /* ---------- save ---------- */
+    g('aiSave').addEventListener('click', () => {
+        const use = rows.filter(r => r.on && r.name.trim() && +r.qty > 0);
+        if (!use.length) { toast('Kam se kam ek item (naam + qty) chahiye'); return; }
+        const doStock = g('aiStock').checked, doPur = g('aiPur').checked, doNew = g('aiNew').checked, doCost = g('aiCost').checked;
+        if (!doStock && !doPur) { toast('Stock ya Purchase mein se kuch ek chuno'); return; }
+        const date = g('aiDate').value || today(), firm = g('aiFirm').value, billNo = g('aiBillNo').value.trim(), supName = g('aiSup').value.trim();
+        if (doPur && billNo && purchases.some(p => p.billNo === billNo && norm(p.supplier) === norm(supName)) &&
+            !confirm('Is supplier ka bill no. ' + billNo + ' pehle se save hai. Phir bhi save karein?')) return;
+
+        let taxable = 0, tax = 0; const made = [], serial = [];
+        use.forEach(r => {
+            const gs = +r.gst || 0, unit = unitOf(r), tx = round2(unit * r.qty);
+            taxable += tx; tax += round2(tx * gs / 100);
+            if (!doStock) return;
+            let p = match(r.name);
+            if (!p) {
+                if (!doNew) return;
+                p = { name: r.name.trim(), barcode: '', hsn: r.hsn || '', price: round2(+r.price || unit), gst: gs, stock: 0, cost: 0 };
+                inventory.push(p); made.push(p.name);
+            } else if (+r.price > 0) p.price = +r.price;
+            if (doCost) p.cost = round2(unit);
+            if (!p.hsn && r.hsn) p.hsn = r.hsn;
+            p.stock = r3((parseFloat(p.stock) || 0) + r.qty);
+            if (p.track) {
+                p.batches = p.batches || [];
+                const no = billNo || ('BILL-' + date), b = p.batches.find(x => x.no === no);
+                if (b) b.qty = r3(b.qty + r.qty); else p.batches.push({ no, exp: '', qty: r.qty });
+            }
+            if (p.serial) serial.push(p.name);
+            stockLog.push({ date: today(), product: p.name, change: r.qty, balance: p.stock, reason: 'AI bill scan' + (billNo ? ' ' + billNo : '') });
+        });
+
+        let purMsg = '';
+        if (doPur) {
+            let sup = null;
+            if (supName) {
+                sup = suppliers.find(s => norm(s.name) === norm(supName)) || (headGstin && suppliers.find(s => String(s.gstin || '').toUpperCase() === headGstin));
+                if (!sup) { sup = { id: uid(), seq: nextSeq(), name: supName, phone: '', gstin: headGstin, address: '' }; suppliers.push(sup); }
+            }
+            const total = round2(taxable + tax), paid = parseFloat(g('aiPaid').value) || 0;
+            const rec = {
+                id: uid(), seq: nextSeq(), date, firm, supplierId: sup ? sup.id : '', supplier: sup ? sup.name : 'Cash / Direct', billNo,
+                desc: 'AI bill scan (' + use.length + ' items): ' + use.slice(0, 3).map(r => r.name.trim()).join(', ') + (use.length > 3 ? '...' : ''),
+                taxable: round2(taxable), gstRate: taxable > 0 ? round2(tax / taxable * 100) : 0, tax: round2(tax), total, payments: []
+            };
+            if (paid > 0) rec.payments.push({ date, amount: round2(paid), mode: g('aiMode').value, note: 'Bill ke saath' });
+            recalcPay(rec); purchases.push(rec);
+            purMsg = ' Purchase ₹' + money(total) + ' bani.';
+        }
+        saveAll(); renderAll();
+        g('aiOv').style.display = 'none';
+        toast('✅ Save ho gaya.' + (doStock ? ' ' + use.length + ' item stock mein.' : '') + (made.length ? ' ' + made.length + ' naya product bana (bikri bhaav check kar lo).' : '') + purMsg);
+        if (serial.length) setTimeout(() => toast('⚠️ Serial/IMEI wale product: ' + serial.join(', ') + '. Unke serial Stock tab mein 🔢 Serials se add karo.'), 3800);
+    });
+})();
+</script>
 </body>
 </html>
 
