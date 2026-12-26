@@ -6457,6 +6457,216 @@ function exportRegisterCsv() {
     });
 })();
 </script>
+    <script>
+/* ===== PATCH 20: Naya Barcode Scanner (BarcodeDetector + ZXing, checksum jaanch, photo se padhna) ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    const modal = g('scannerModal');
+    if (!modal) return;
+
+    modal.innerHTML = `
+    <div style="background:#fff; padding:12px; border-radius:8px; text-align:center; width:360px; max-width:96%; max-height:96vh; overflow-y:auto;">
+        <h4 style="margin:0 0 8px 0;">📷 Barcode scan karo</h4>
+        <div style="position:relative; background:#000; border-radius:6px; overflow:hidden;">
+            <video id="scVideo" playsinline muted autoplay style="width:100%; display:block; max-height:50vh; object-fit:cover;"></video>
+            <div style="position:absolute; left:8%; right:8%; top:30%; bottom:30%; border:2px solid #28a745; border-radius:6px; pointer-events:none;"></div>
+        </div>
+        <div id="scMsg" style="font-size:12px; color:#555; margin:8px 0; min-height:34px; line-height:1.5;"></div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+            <button type="button" id="scTorch" class="btn-grey" style="flex:1; display:none;">🔦 Torch</button>
+            <button type="button" id="scPhoto" class="btn-info" style="flex:1;">🖼️ Photo se padho</button>
+        </div>
+        <input type="text" id="scManual" class="input-field" placeholder="Ya barcode number yahan likho" inputmode="numeric">
+        <div style="display:flex; gap:6px;">
+            <button type="button" id="scManualOk" class="btn-success" style="flex:1;">OK</button>
+            <button type="button" id="scClose" class="btn-danger" style="flex:1;">Band karo</button>
+        </div>
+        <input type="file" id="scFile" accept="image/*" capture="environment" style="display:none;">
+    </div>`;
+
+    let stream = null, track = null, running = false, timer = null, eng = null, zxReader = null;
+    let lastCand = '', candCount = 0, torchOn = false;
+    const msg = t => { g('scMsg').innerHTML = t; };
+    const cv = document.createElement('canvas');
+    const cx = cv.getContext('2d', { willReadFrequently: true });
+
+    function validCode(c) {
+        if (!/^\d+$/.test(c)) return c.length >= 3;
+        if (![8, 12, 13].includes(c.length)) return c.length >= 6;
+        const d = c.split('').map(Number), chk = d.pop();
+        let s = 0, w = 3;
+        for (let i = d.length - 1; i >= 0; i--) { s += d[i] * w; w = (w === 3 ? 1 : 3); }
+        return (10 - (s % 10)) % 10 === chk;
+    }
+
+    function loadZX() {
+        return new Promise((res, rej) => {
+            if (window.ZXing) return res();
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.20.0/umd/index.min.js';
+            s.onload = res;
+            s.onerror = () => rej(new Error('Scanner library load nahi hui (internet check karo)'));
+            document.head.appendChild(s);
+        });
+    }
+    async function makeEngine() {
+        if (eng) return eng;
+        if ('BarcodeDetector' in window) {
+            try {
+                const sup = await BarcodeDetector.getSupportedFormats();
+                const f = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'codabar'].filter(x => sup.includes(x));
+                if (f.length) { eng = { type: 'native', det: new BarcodeDetector({ formats: f }) }; return eng; }
+            } catch (e) {}
+        }
+        await loadZX();
+        zxReader = new ZXing.MultiFormatReader();
+        const hints = new Map();
+        const BF = ZXing.BarcodeFormat;
+        hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [BF.EAN_13, BF.EAN_8, BF.UPC_A, BF.UPC_E, BF.CODE_128, BF.CODE_39, BF.ITF]);
+        hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+        zxReader.setHints(hints);
+        eng = { type: 'zx' };
+        return eng;
+    }
+    function zxDecode(canvas) {
+        const lum = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+        const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(lum));
+        return zxReader.decode(bmp).getText();
+    }
+
+    function done(code) {
+        stopScan();
+        try { if (navigator.vibrate) navigator.vibrate(120); } catch (e) {}
+        if (activeScannerTarget === 'global') {
+            g('globalBarcodeScan').value = code;
+            handleGlobalBarcode({ key: 'Enter', preventDefault: () => {} });
+        } else {
+            g('prodBarcode').value = code;
+            toast('Barcode mil gaya: ' + code);
+        }
+    }
+    function candidate(code) {
+        if (!validCode(code)) { msg('⚠️ Galat padha gaya (' + code + '), phir se koshish ho rahi hai...'); lastCand = ''; candCount = 0; return; }
+        if (code === lastCand) candCount++; else { lastCand = code; candCount = 1; }
+        if (candCount >= 2) done(code); else msg('Pakad liya: ' + code + ' ... pakki kar raha hoon');
+    }
+    async function tick() {
+        if (!running) return;
+        const v = g('scVideo');
+        if (v.readyState >= 2 && v.videoWidth) {
+            let code = '';
+            try {
+                if (eng.type === 'native') {
+                    const r = await eng.det.detect(v);
+                    if (r && r.length) code = r[0].rawValue;
+                } else {
+                    const w = v.videoWidth, h = v.videoHeight;
+                    const sw = Math.round(w * 0.84), sh = Math.round(h * 0.45);
+                    const sx = Math.round((w - sw) / 2), sy = Math.round((h - sh) / 2);
+                    cv.width = sw; cv.height = sh;
+                    cx.drawImage(v, sx, sy, sw, sh, 0, 0, sw, sh);
+                    try { code = zxDecode(cv); } catch (e) {}
+                }
+            } catch (e) {}
+            if (code) candidate(String(code).trim());
+        }
+        if (running) timer = setTimeout(tick, eng.type === 'native' ? 120 : 180);
+    }
+    function camError(e) {
+        if (!window.isSecureContext) return '❌ Camera sirf <b>HTTPS</b> (ya localhost) par chalta hai. App ko <b>https://</b> link se kholo (Firebase Hosting / Netlify / GitHub Pages). File ya http se camera block hota hai. Tab tak neeche <b>"Photo se padho"</b> use karo.';
+        const n = e && e.name;
+        if (n === 'NotAllowedError' || n === 'SecurityError') return '❌ Camera ki permission band hai. Browser ke address bar ke taale (🔒) par tap karke Camera ko Allow karo, phir dobara scan dabao.';
+        if (n === 'NotFoundError') return '❌ Is device mein camera nahi mila.';
+        if (n === 'NotReadableError') return '❌ Camera kisi aur app mein chal raha hai. Wo band karke dobara try karo.';
+        return '❌ Camera start nahi ho saka (' + esc((e && (e.message || e.name)) || '') + ').';
+    }
+    async function startScan(target) {
+        activeScannerTarget = target || 'global';
+        modal.style.display = 'flex';
+        g('scManual').value = '';
+        lastCand = ''; candCount = 0; torchOn = false;
+        g('scTorch').style.display = 'none';
+        msg('Camera chalu ho raha hai...');
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg(camError(null)); return; }
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        } catch (e) { msg(camError(e)); return; }
+        const v = g('scVideo');
+        v.srcObject = stream;
+        try { await v.play(); } catch (e) {}
+        track = stream.getVideoTracks()[0];
+        try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+        try { const cap = track.getCapabilities && track.getCapabilities(); if (cap && cap.torch) g('scTorch').style.display = 'block'; } catch (e) {}
+        try { await makeEngine(); } catch (e) { msg('❌ ' + esc(e.message)); return; }
+        msg('Barcode ko hare dabbe ke andar rakho. Thoda door se, seedha aur roshni mein.');
+        running = true;
+        tick();
+    }
+    function stopScan() {
+        running = false;
+        clearTimeout(timer);
+        try { if (stream) stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        stream = null; track = null;
+        const v = g('scVideo'); if (v) v.srcObject = null;
+        modal.style.display = 'none';
+    }
+    window.startCameraScanner = startScan;
+    window.stopCameraScanner = stopScan;
+
+    async function decodePhoto(file) {
+        msg('⏳ Photo padhi ja rahi hai...');
+        const img = await new Promise((res, rej) => {
+            const i = new Image(), u = URL.createObjectURL(file);
+            i.onload = () => { URL.revokeObjectURL(u); res(i); };
+            i.onerror = () => { URL.revokeObjectURL(u); rej(new Error('Image khul nahi paayi')); };
+            i.src = u;
+        });
+        await makeEngine();
+        if (eng.type === 'native') {
+            try { const r = await eng.det.detect(img); if (r && r.length) return String(r[0].rawValue).trim(); } catch (e) {}
+        }
+        if (!window.ZXing) { await loadZX(); }
+        if (!zxReader) {
+            zxReader = new ZXing.MultiFormatReader();
+            const hints = new Map(), BF = ZXing.BarcodeFormat;
+            hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [BF.EAN_13, BF.EAN_8, BF.UPC_A, BF.UPC_E, BF.CODE_128, BF.CODE_39, BF.ITF]);
+            hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+            zxReader.setHints(hints);
+        }
+        const c = document.createElement('canvas'), x = c.getContext('2d', { willReadFrequently: true });
+        for (const width of [1600, 1000, 2200]) {
+            for (const rot of [0, 90]) {
+                const s = width / Math.max(img.width, img.height);
+                const w = Math.round(img.width * s), h = Math.round(img.height * s);
+                if (rot === 0) { c.width = w; c.height = h; x.drawImage(img, 0, 0, w, h); }
+                else { c.width = h; c.height = w; x.save(); x.translate(h, 0); x.rotate(Math.PI / 2); x.drawImage(img, 0, 0, w, h); x.restore(); }
+                try { const t = zxDecode(c); if (t) return String(t).trim(); } catch (e) {}
+            }
+        }
+        return '';
+    }
+    g('scPhoto').addEventListener('click', () => g('scFile').click());
+    g('scFile').addEventListener('change', async e => {
+        const f = e.target.files[0]; e.target.value = '';
+        if (!f) return;
+        try {
+            const code = await decodePhoto(f);
+            if (!code) { msg('❌ Photo mein barcode nahi mila. Barcode ko paas se, seedha aur saaf photo mein lo, ya neeche number likh do.'); return; }
+            if (!validCode(code)) { msg('⚠️ Padha gaya number (' + esc(code) + ') galat lag raha hai. Dobara photo lo.'); return; }
+            done(code);
+        } catch (err) { msg('❌ ' + esc(err.message || err)); }
+    });
+
+    g('scTorch').addEventListener('click', async () => {
+        if (!track) return;
+        try { torchOn = !torchOn; await track.applyConstraints({ advanced: [{ torch: torchOn }] }); } catch (e) { toast('Is phone par torch support nahi'); }
+    });
+    const manual = () => { const c = g('scManual').value.trim(); if (c.length < 3) { toast('Barcode number likho'); return; } done(c); };
+    g('scManualOk').addEventListener('click', manual);
+    g('scManual').addEventListener('keypress', e => { if (e.key === 'Enter') manual(); });
+    g('scClose').addEventListener('click', stopScan);
+})();
+</script>
 </body>
 </html>
 
