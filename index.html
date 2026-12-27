@@ -85,7 +85,10 @@
                 <input type="text" id="authFirmName" class="input-field" placeholder="Aapki firm / dukaan ka naam">
             </div>
             <input type="email" id="authEmail" class="input-field" placeholder="Email" autocomplete="username">
-            <input type="password" id="authPassword" class="input-field" placeholder="Password (kam se kam 6 character)" autocomplete="current-password">
+           <div style="position:relative;">
+    <input type="password" id="authPassword" class="input-field" placeholder="Password (kam se kam 6 character)" autocomplete="current-password" style="padding-right:44px;">
+    <button type="button" onclick="var p=document.getElementById('authPassword');var s=p.type==='password';p.type=s?'text':'password';this.textContent=s?'🙈':'👁️';" style="position:absolute; right:4px; top:3px; height:30px; width:38px; border:none; background:transparent; cursor:pointer; font-size:18px; padding:0;">👁️</button>
+</div>
             <button type="button" id="authSubmitBtn" class="btn-success" style="width:100%;">Login</button>
             <div id="authError" style="color:#b30000; font-size:12px; margin-top:8px; min-height:16px;"></div>
             <div style="margin-top:8px; font-size:13px; text-align:center;">
