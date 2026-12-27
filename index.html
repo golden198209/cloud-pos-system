@@ -7001,6 +7001,55 @@ function exportRegisterCsv() {
     });
 })();
 </script>
+    <script>
+/* ===== PATCH 23: OCR button hatao + Gemini key ek baar daalo, har device par apne aap ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    const KEY = 'gs_gemini_key', MODEL = 'gs_gemini_model';
+    if (localStorage.getItem(KEY) === 'SERVER') localStorage.removeItem(KEY);
+
+    document.querySelectorAll('.bs-open').forEach(b => {
+        const bx = b.closest('.box-section');
+        if (bx) bx.style.display = 'none';
+    });
+
+    const ref = () => (typeof db !== 'undefined' && db && typeof currentUser !== 'undefined' && currentUser)
+        ? db.collection('users').doc(currentUser.uid).collection('meta').doc('ai') : null;
+
+    async function push() {
+        const r = ref(), k = localStorage.getItem(KEY) || '';
+        if (!r || !k || k === 'SERVER') return;
+        try { await r.set({ key: k, model: localStorage.getItem(MODEL) || '', at: Date.now() }); } catch (e) { console.error(e); }
+    }
+
+    let tries = 0;
+    const t = setInterval(async () => {
+        tries++;
+        const r = ref();
+        if (!r) { if (tries > 90) clearInterval(t); return; }
+        clearInterval(t);
+        try {
+            const s = await r.get(), local = localStorage.getItem(KEY) || '';
+            if (s.exists && s.data().key) {
+                if (!local || local === 'SERVER') {
+                    localStorage.setItem(KEY, s.data().key);
+                    if (s.data().model) localStorage.setItem(MODEL, s.data().model);
+                    if (g('aiKey')) g('aiKey').value = s.data().key;
+                    if (g('aiModel')) g('aiModel').value = s.data().model || '';
+                }
+            } else if (local && local !== 'SERVER') {
+                push();
+            }
+        } catch (e) { console.error(e); }
+    }, 1000);
+
+    if (g('aiKeySave')) g('aiKeySave').addEventListener('click', () => setTimeout(push, 150));
+    if (g('aiFile')) g('aiFile').addEventListener('change', push, true);
+    if (g('aiKeyClear')) g('aiKeyClear').addEventListener('click', async () => {
+        const r = ref(); if (r) { try { await r.delete(); } catch (e) {} }
+    });
+})();
+</script>
 </body>
 </html>
 
