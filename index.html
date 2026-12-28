@@ -7146,6 +7146,127 @@ function exportRegisterCsv() {
     };
 })();
 </script>
+<script>
+/* ===== PATCH 26: Google server busy ho to dobara koshish + dusre model se try ===== */
+(function () {
+    const inner = window.fetch.bind(window);
+    const GURL = /generativelanguage\.googleapis\.com\/v1beta\/models\/([^:\/?]+):generateContent/;
+    let alts = null;
+
+    async function altModels(url) {
+        if (alts) return alts;
+        alts = [];
+        try {
+            const key = /[?&]key=([^&]+)/.exec(url)[1];
+            const r = await inner('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + key);
+            const j = await r.json();
+            const ver = n => { const m = /gemini-(\d+(?:\.\d+)?)/.exec(n); return m ? parseFloat(m[1]) : 0; };
+            alts = (j.models || [])
+                .filter(m => (m.supportedGenerationMethods || []).includes('generateContent') && /flash/i.test(m.name) && !/image|tts|live|audio|embedding|exp|robotics/i.test(m.name))
+                .map(m => m.name.replace(/^models\//, ''))
+                .sort((a, b) => (/lite/i.test(a) - /lite/i.test(b)) || (/preview/i.test(a) - /preview/i.test(b)) || (ver(b) - ver(a)));
+        } catch (e) {}
+        return alts;
+    }
+    async function busy(r) {
+        if ([429, 500, 502, 503, 504].includes(r.status)) return true;
+        if (r.status === 400 || r.status === 404) return false;
+        return false;
+    }
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    window.fetch = async function (url, opts) {
+        const u = typeof url === 'string' ? url : ((url && url.url) || '');
+        const m = GURL.exec(u);
+        if (!m) return inner(url, opts);
+        const el = document.getElementById('aiProg');
+        const say = t => { if (el) el.innerHTML = t; };
+        const cur = decodeURIComponent(m[1]);
+
+        const plan = [cur, cur, cur];                  // pehle isi model ko 3 baar
+        let last = null;
+        for (let i = 0; i < plan.length; i++) {
+            if (i > 0) { say('⏳ Google ka server busy hai, dobara koshish ho rahi hai (' + (i + 1) + '/' + plan.length + '+)...'); await sleep(i * 3000); }
+            last = await inner(url, opts);
+            if (!(await busy(last))) return last;
+        }
+        // dusre models
+        const list = (await altModels(u)).filter(x => x !== cur).slice(0, 3);
+        for (const mod of list) {
+            say('⏳ Dusre AI model (' + mod + ') se koshish ho rahi hai...');
+            const r = await inner(u.replace(m[1], encodeURIComponent(mod)), opts);
+            if (r.ok) { if (typeof toast === 'function') toast('Is baar ' + mod + ' se scan hua'); return r; }
+            last = r;
+            if (!(await busy(r))) break;
+        }
+        return last;
+    };
+
+    // galat "key check karo" message ki jagah sahi message
+    const el = document.getElementById('aiProg');
+    if (el) new MutationObserver(() => {
+        const t = el.innerText || '';
+        if (/high demand|overloaded|UNAVAILABLE|busy/i.test(t) && t.indexOf('❌') >= 0 && !el.dataset.fixed) {
+            el.dataset.fixed = '1';
+            el.innerHTML = '❌ Google ka AI abhi bahut busy hai (kai baar koshish ki). <b>1-2 minute baad dobara try karo.</b> Aapki key ya photo mein koi galti nahi hai.';
+            setTimeout(() => { delete el.dataset.fixed; }, 500);
+        }
+    }).observe(el, { childList: true, characterData: true, subtree: true });
+})();
+</script>
+    <script>
+/* ===== PATCH 27: Scan ka time dikhao, 60 sec par rok do, tez model chunne ka button ===== */
+(function () {
+    const g = id => document.getElementById(id);
+    const inner = window.fetch.bind(window);
+    const GURL = /generativelanguage\.googleapis\.com\/v1beta\/models\/([^:\/?]+):generateContent/;
+
+    window.fetch = async function (url, opts) {
+        const u = typeof url === 'string' ? url : ((url && url.url) || '');
+        const m = GURL.exec(u);
+        if (!m) return inner(url, opts);
+        const ctl = new AbortController(), t0 = Date.now();
+        const to = setTimeout(() => ctl.abort(), 60000);
+        try {
+            const r = await inner(url, Object.assign({}, opts, { signal: ctl.signal }));
+            if (r.ok && typeof toast === 'function') toast('✅ Scan ' + Math.round((Date.now() - t0) / 1000) + ' second mein hua (model: ' + decodeURIComponent(m[1]) + ')');
+            return r;
+        } catch (e) {
+            if (e && e.name === 'AbortError') {
+                return new Response(JSON.stringify({ error: { message: 'Google ne 60 second tak jawab nahi diya. Server slow hai, thodi der baad ya tez model se try karo.' } }), { status: 504, headers: { 'Content-Type': 'application/json' } });
+            }
+            throw e;
+        } finally { clearTimeout(to); }
+    };
+
+    // Settings mein tez model chunne ka button
+    const mb = g('aiModel') && g('aiModel').closest('.box-section');
+    if (!mb) return;
+    mb.insertAdjacentHTML('beforeend', '<button type="button" id="aiListBtn" class="btn-grey" style="margin-top:6px;">📋 Tez model chuno</button><div id="aiModels" style="margin-top:8px; font-size:12px; line-height:2.2;"></div>');
+    g('aiListBtn').addEventListener('click', async () => {
+        const key = (g('aiKey').value.trim()) || localStorage.getItem('gs_gemini_key') || '';
+        if (!key || key === 'SERVER') { toast('Pehle apni key daalo aur Save karo'); return; }
+        const box = g('aiModels'); box.innerText = 'Models dhoondh raha hoon...';
+        try {
+            const r = await inner('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(key));
+            const j = await r.json();
+            if (!r.ok) throw new Error((j.error && j.error.message) || 'Error');
+            const list = (j.models || [])
+                .filter(x => (x.supportedGenerationMethods || []).includes('generateContent') && /flash/i.test(x.name) && !/image|tts|live|audio|embedding|robotics/i.test(x.name))
+                .map(x => x.name.replace(/^models\//, ''));
+            list.sort((a, b) => (/lite/i.test(b) - /lite/i.test(a)) || a.localeCompare(b));
+            if (!list.length) { box.innerText = 'Koi model nahi mila. Key check karo.'; return; }
+            box.innerHTML = '<b>⚡ = sabse tez (thoda kam sahi ho sakta hai). Tap karke chuno:</b><br>' +
+                list.map(n => '<button type="button" class="btn-info btn-sm aiPick" data-m="' + esc(n) + '">' + (/lite/i.test(n) ? '⚡ ' : '') + esc(n) + '</button>').join(' ');
+            box.querySelectorAll('.aiPick').forEach(b => b.addEventListener('click', () => {
+                g('aiModel').value = b.dataset.m;
+                g('aiKeySave').click();
+                toast('Model set ho gaya: ' + b.dataset.m);
+            }));
+        } catch (e) { box.innerText = '❌ ' + e.message; }
+    });
+})();
+</script>
 </body>
 </html>
 
