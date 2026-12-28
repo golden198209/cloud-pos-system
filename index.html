@@ -7080,6 +7080,72 @@ function exportRegisterCsv() {
     ['authPassword', 'lockPinInput', 'newPinInput'].forEach(addEye);
 })();
 </script>
+    <script>
+/* ===== PATCH 25: AI Bill Scan tez karo (kam soch + chhoti photo + seconds ki ginti) ===== */
+(function () {
+    const realFetch = window.fetch.bind(window);
+    const VKEY = 'gs_think_variant';
+    const variants = [{ thinkingLevel: 'minimal' }, { thinkingBudget: 0 }, null];
+
+    function shrink(b64) {
+        return new Promise(res => {
+            const img = new Image();
+            img.onload = () => {
+                const s = Math.min(1, 1500 / Math.max(img.width, img.height));
+                if (s >= 1) { res(b64); return; }
+                const c = document.createElement('canvas');
+                c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+                const x = c.getContext('2d');
+                x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+                x.drawImage(img, 0, 0, c.width, c.height);
+                res(c.toDataURL('image/jpeg', 0.82).split(',')[1]);
+            };
+            img.onerror = () => res(b64);
+            img.src = 'data:image/jpeg;base64,' + b64;
+        });
+    }
+
+    window.fetch = async function (url, opts) {
+        const u = typeof url === 'string' ? url : ((url && url.url) || '');
+        if (!/generativelanguage\.googleapis\.com\/.*:generateContent/.test(u) || !opts || !opts.body) return realFetch(url, opts);
+        let body;
+        try { body = JSON.parse(opts.body); } catch (e) { return realFetch(url, opts); }
+
+        // photo chhoti karo
+        try {
+            for (const c of (body.contents || [])) {
+                for (const p of (c.parts || [])) {
+                    if (p.inline_data && p.inline_data.mime_type === 'image/jpeg') p.inline_data.data = await shrink(p.inline_data.data);
+                }
+            }
+        } catch (e) {}
+
+        // seconds ki ginti
+        const t0 = Date.now(), el = document.getElementById('aiProg');
+        const timer = setInterval(() => {
+            if (el && /AI bill padh/.test(el.innerText)) el.innerHTML = '🤖 AI bill padh raha hai... ' + Math.round((Date.now() - t0) / 1000) + ' second';
+        }, 1000);
+
+        try {
+            let start = parseInt(localStorage.getItem(VKEY), 10);
+            if (isNaN(start) || start < 0 || start >= variants.length) start = 0;
+            for (let i = start; i < variants.length; i++) {
+                const b = JSON.parse(JSON.stringify(body));
+                b.generationConfig = b.generationConfig || {};
+                if (variants[i]) b.generationConfig.thinkingConfig = variants[i];
+                const r = await realFetch(url, Object.assign({}, opts, { body: JSON.stringify(b) }));
+                if (r.status === 400 && i < variants.length - 1) {
+                    const txt = await r.clone().text();
+                    if (/think/i.test(txt)) continue;       // is model par ye setting nahi chalti, agla tareeka
+                }
+                localStorage.setItem(VKEY, String(i));
+                return r;
+            }
+        } finally { clearInterval(timer); }
+        return realFetch(url, opts);
+    };
+})();
+</script>
 </body>
 </html>
 
